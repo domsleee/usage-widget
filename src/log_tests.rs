@@ -6,26 +6,44 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn isolated(run: impl FnOnce(&Path)) {
-    if let Some(dir) = std::env::var_os("WIDGET_TEST_HOME") {
-        let dir = PathBuf::from(dir);
-        assert_eq!(std::env::home_dir().unwrap(), dir);
-        run(&dir);
-        fs::write(dir.join("complete"), []).unwrap();
-        return;
-    }
     let thread = std::thread::current();
     let name = thread.name().unwrap();
-    let root = std::env::temp_dir().join(format!("widget-{name}-{}", std::process::id()));
+    let parent = std::env::var("WIDGET_TEST_PARENT")
+        .ok()
+        .map(|s| s.parse::<u32>().unwrap());
+    let owner = parent.unwrap_or_else(std::process::id);
+    let root = std::env::temp_dir().join(format!("widget-{name}-{owner}"));
+    let marker = root.join("pending");
+    if parent.is_some() {
+        assert_eq!(std::env::home_dir().unwrap(), root);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), name);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        // The fresh home has no subdirectories or symlinks. Reject any cache
+        // or history path that could escape it before creating the first file.
+        for dir in [paths::cache_dir(), paths::data_local_dir()] {
+            let dir = dir.unwrap();
+            let relative = dir.strip_prefix(&root).unwrap();
+            assert!(
+                relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            );
+        }
+        run(&root);
+        fs::remove_file(marker).unwrap();
+        return;
+    }
     fs::create_dir(&root).unwrap();
+    fs::write(&marker, name).unwrap();
     // The subprocess owns HOME and the cache. No login, network or widget window.
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--include-ignored", "--nocapture"])
         .env("HOME", &root)
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_DATA_HOME", root.join("data"))
-        .env("WIDGET_TEST_HOME", &root)
+        .env("WIDGET_TEST_PARENT", owner.to_string())
         .status();
-    let ran = root.join("complete").exists();
+    let ran = !marker.exists();
     fs::remove_dir_all(&root).unwrap();
     assert!(result.unwrap().success() && ran);
 }
