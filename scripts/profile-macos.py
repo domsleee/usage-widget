@@ -13,6 +13,8 @@ separate widget for each run. Use --seconds 75 to include clock changes.
 Add --drag to move the system pointer for a one-second, 240-point drag per
 run. Requires Accessibility access and an idle desktop. Reports widget CPU,
 observed position changes and p95 distance from the target at 120 Hz.
+CPU covers motion only. The Windows check uses a separate hidden window.
+See docs/drag-performance.md for its command and measurement limits.
 
     python3 scripts/profile-macos.py target/widget-before target/release/usage-widget \
         --show-window --drag --seconds 1 --save-drag-cpu 25
@@ -121,13 +123,11 @@ def measure_window(exe, env, cache, cached_responses, seconds, driver):
                 raise RuntimeError("The widget did not process the fixture")
             result = median(memory), peak, cpu * 1000, idle
             if driver:
-                start_cpu, _, _ = sample(process)
                 run = subprocess.run([driver, str(process.pid)], stdout=subprocess.PIPE)
                 if run.returncode:
                     sys.exit("No drag comparison recorded")
-                drag_cpu = (sample(process)[0] - start_cpu) * 1000
-                changes, error = run.stdout.split()
-                result += drag_cpu, int(changes), float(error)
+                drag_cpu, changes, error, elapsed, missed = run.stdout.split()
+                result += float(drag_cpu), int(changes), float(error), float(elapsed), int(missed)
             return result
         finally:
             process.terminate()
@@ -149,7 +149,8 @@ def compare(args, driver):
                     result = measure_window(exe, env, cache, args.cached_responses, args.seconds, driver)
                     detail = "{:.2f} MiB   peak {:.2f} MiB   first 3s CPU {:.1f} ms   idle CPU {:.3f}%"
                     if args.drag:
-                        detail += "   drag CPU {:.1f} ms   {} moves   p95 error {:.1f} pt"
+                        detail += ("   drag CPU {:.1f} ms   {} moves   p95 error {:.1f} pt"
+                                   "   motion {:.1f} ms   {} missed deadlines")
                 else:
                     result = measure_cli(exe, env, cache, args.cached_responses)
                     detail = "CLI peak RSS {:.2f} MiB   CPU {:.1f} ms"
