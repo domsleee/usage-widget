@@ -99,6 +99,30 @@ impl Logs {
             file.flush().unwrap();
         }
     }
+
+    // Check both consumers after sampling. A faster run must still discover
+    // each recent file and reach the last complete line of the measured logs.
+    fn check_cursors(&self, expected_files: usize) {
+        let cache = paths::cache_dir().unwrap().join("usage-widget");
+        for (provider, path) in [("claude", &self.claude), ("codex", &self.codex)] {
+            for kind in ["estimate", "spend"] {
+                let bytes = fs::read(cache.join(format!("{provider}-{kind}.json"))).unwrap();
+                let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let scan = if kind == "spend" {
+                    &state["scan"]
+                } else {
+                    &state
+                };
+                let files = scan["files"].as_object().unwrap();
+                assert_eq!(files.len(), expected_files, "{provider} {kind}");
+                assert!(files.contains_key(path.to_str().unwrap()));
+                for (file, cursor) in files {
+                    let offset = cursor.get("offset").unwrap_or(cursor);
+                    assert_eq!(offset, fs::metadata(file).unwrap().len(), "{file:?}");
+                }
+            }
+        }
+    }
 }
 
 fn history_events(provider: &str) -> usize {
@@ -171,6 +195,7 @@ fn profile(home: &Path, recent: bool, growth: u64, name: &str) {
         samples.measure(|| logs.check(logs.now + 3600, true, count as f64));
     }
     samples.report(name);
+    logs.check_cursors(if recent { 1001 } else { 1 });
 }
 
 #[test]
@@ -214,6 +239,7 @@ fn profile_logs_large() {
         let mut samples = Samples::default();
         samples.measure(|| check_refresh(home));
         samples.report("large");
+        logs.check_cursors(2);
     });
 }
 
