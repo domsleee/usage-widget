@@ -181,6 +181,35 @@ fn independent_caches() {
 }
 
 #[test]
+fn sharing_events_preserves_estimate_calibration() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        let read = |pct| {
+            let claude = claude_estimate::usage(
+                &[("week".into(), pct, week)],
+                true,
+                logs.now,
+                "Pro",
+                "statusline",
+            );
+            let codex = codex_estimate::usage(pct, week, true, "pro", logs.now);
+            (claude.estimate[0], codex.estimate)
+        };
+        // Two responses per point, then one more without a percentage tick.
+        read(10.0);
+        for point in 1..=3 {
+            logs.append(point * 2 - 1, logs.now, "\n");
+            logs.append(point * 2, logs.now, "\n");
+            read(10.0 + point as f64);
+        }
+        logs.append(7, logs.now, "\n");
+        assert_eq!(read(13.0), (Some(0.5), Some(0.5)));
+        assert_eq!(read(13.0), (Some(0.5), Some(0.5)));
+    });
+}
+
+#[test]
 #[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
 fn profile_logs() {
     isolated(profile);

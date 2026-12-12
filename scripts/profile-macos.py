@@ -2,11 +2,15 @@
 """Compare macOS release binaries with the same offline Claude fixture.
 
     cargo build --release --locked
-    cp target/release/usage-widget /tmp/widget-before
+    cp target/release/usage-widget target/widget-before
     # Make changes and rebuild, then run
-    python3 scripts/profile-macos.py /tmp/widget-before target/release/usage-widget --save-mib 5
+    python3 scripts/profile-macos.py target/widget-before target/release/usage-widget --save-mib 5
 
 Each run briefly opens a separate widget. Leave the pointer outside it.
+Use --seconds 75 to include clock changes. The separate log benchmark runs
+without a window and checks the totals on every iteration.
+
+    cargo test --release --locked profile_logs -- --ignored --nocapture
 """
 import argparse
 import ctypes as c
@@ -64,7 +68,10 @@ def fixture(home):
 def measure(binary, home, seconds):
     fixture(home)
     exe = shutil.copy2(binary, home / "usage-widget")
-    env = dict(os.environ, HOME=str(home), TMPDIR=str(home), USAGE_WIDGET_AUTO_UPDATE="0")
+    env = dict(
+        os.environ, HOME=str(home), TMPDIR=str(home),
+        USAGE_WIDGET_AUTO_UPDATE="0", USAGE_WIDGET_REFRESH_MINS="5",
+    )
     null = subprocess.DEVNULL  # A terminal makes a release build relaunch and detach.
     with subprocess.Popen([exe], env=env, stdin=null, stdout=null, stderr=null) as process:
         try:
@@ -107,7 +114,10 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as tmp:
                 mib, startup, idle = measure(binary, Path(tmp), args.seconds)
             results[i].append(mib)
-            print(f"{binary}   {mib:.2f} MiB   first 3s CPU {startup:.1f} ms   idle CPU {idle:.3f}%", flush=True)
+            print(
+                f"{binary}   {mib:.2f} MiB   first 3s CPU {startup:.1f} ms   idle CPU {idle:.3f}%",
+                flush=True,
+            )
     saved = median(results[0]) - median(results[1])
     print(f"Median physical footprint saving {saved:.2f} MiB")
     if args.save_mib is not None and saved < args.save_mib:
