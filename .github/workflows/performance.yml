@@ -10,6 +10,10 @@ on:
         required: true
         default: 'HEAD^'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -37,7 +41,7 @@ jobs:
         run: python -B scripts/test_verify_perf.py
       - name: Compare offline scanner workloads
         env:
-          PERF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || inputs.base }}
+          PERF_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || inputs.base }}
         shell: bash
         run: python scripts/verify_perf.py --base "$PERF_BASE"
       - name: Save measurements

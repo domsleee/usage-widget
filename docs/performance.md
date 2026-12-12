@@ -10,6 +10,9 @@ different commit. Both builds use the same fixtures on the same machine. The
 runner extracts the reference into a temporary directory, leaving your checkout
 in place. For the original scanner it also supplies the current build manifest,
 test paths and a small adapter to call its separate estimate and spend APIs.
+The report marks these runs with `legacy_adapted: true`. They compare scanner
+code using the same dependencies and release settings. Use two revisions
+with native benchmark support to measure changes to the build itself.
 
 The checks use synthetic transcripts and temporary caches. They need no
 accounts, API calls, agents or model tokens. They run without showing the
@@ -65,11 +68,14 @@ the median paired change, its median absolute deviation and the limit used.
 Use `--output PATH` to keep a separate report.
 
 [GitHub Actions](../.github/workflows/performance.yml) runs the same check on
-Windows and macOS for pull requests and merge queues. Each job compares the
-proposed merge with the event's base commit, shows a summary and saves the
-JSON artifact. Manual runs accept a base revision. To block merges on failure,
-require both `Widget performance (windows-latest)` and
-`Widget performance (macos-latest)` in the target branch rules.
+Windows and macOS for pull requests and merge queues. A pull request compares
+the tested merge commit with its first parent. A merge queue supplies its own
+base. Each job shows a summary and saves the JSON artifact.
+
+Keep both jobs advisory while calibrating the budgets. Once the workflow is
+on the default branch, run it manually several times with base `HEAD`. Check
+the paired changes and their spread on both platforms before requiring these
+jobs for merges.
 
 Run `python -B scripts/test_verify_perf.py` for fast checks of the decision
 logic. Use `--case duplicates` for just the replay workload. To check whether

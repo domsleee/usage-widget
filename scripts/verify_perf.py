@@ -61,12 +61,14 @@ pub fn home_dir() -> Option<std::path::PathBuf> { Some(crate::log_tests::home().
 pub fn cache_dir() -> Option<std::path::PathBuf> { Some(home_dir()?.join("cache")) }
 pub fn data_local_dir() -> Option<std::path::PathBuf> { Some(home_dir()?.join("data")) }
 ''')
-    for name in ("logs.rs", "claude_estimate.rs", "codex_estimate.rs"):
+    roots = ("logs.rs",) if (src / "logs.rs").exists() else ("claude_estimate.rs", "codex_estimate.rs")
+    for name in roots:
         path = src / name
-        if path.exists():
-            code = path.read_text(encoding="utf-8")
-            path.write_text(code.replace("std::env::home_dir()", "crate::paths::home_dir()"),
-                            encoding="utf-8")
+        code = path.read_text(encoding="utf-8")
+        if "std::env::home_dir()" not in code:
+            raise RuntimeError(f"Cannot isolate the transcript root in {name}")
+        path.write_text(code.replace("std::env::home_dir()", "crate::paths::home_dir()"),
+                        encoding="utf-8")
     adapter = ROOT / "src/log_tests/checks.rs"
     if "pub fn fractions(" in (src / "claude_estimate.rs").read_text(encoding="utf-8"):
         adapter = ROOT / "scripts/perf_legacy.rs"
@@ -80,7 +82,8 @@ def snapshot(rev, tree):
     # Run exactly the same fixture sizes and timing boundaries on both sides.
     harness = tree / "src/log_tests"
     harness.mkdir(exist_ok=True)
-    if not (harness / "resources.rs").exists():
+    legacy = not (harness / "resources.rs").exists()
+    if legacy:
         adapt_legacy(tree)
     shutil.copy2(ROOT / "src/log_tests.rs", tree / "src/log_tests.rs")
     shutil.copy2(ROOT / "src/log_tests/resources.rs", harness / "resources.rs")
@@ -89,20 +92,20 @@ def snapshot(rev, tree):
     name = "usage-widget-perf-" + rev[:12]
     with (tree / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname = "{name}"\npath = "src/main.rs"\n')
-    return name
+    return name, legacy
 
 
 def build(rev, directory):
     directory.mkdir()
     tree = directory / "source" if rev else ROOT
-    name = snapshot(rev, tree) if rev else "usage-widget"
+    name, legacy = snapshot(rev, tree) if rev else ("usage-widget", False)
     result = subprocess.check_output([
         "cargo", "test", "--release", "--no-run", "--locked", "--bin", name,
         "--message-format=json-render-diagnostics", "--target-dir", str(ROOT / "target"),
     ], cwd=tree, encoding="utf-8")
     executable, = [Path(m["executable"]) for m in map(json.loads, result.splitlines())
                    if m.get("executable") and m["profile"]["test"]]
-    return Path(shutil.copy2(executable, directory / executable.name))
+    return Path(shutil.copy2(executable, directory / executable.name)), legacy
 
 
 def sample(binary, case):
@@ -149,15 +152,21 @@ def verify(args, report):
                   platform=platform.platform(), runs=args.runs, cases={})
     print(f"Comparing {base[:12]} with {report['candidate']}", flush=True)
     failed = False
-    with tempfile.TemporaryDirectory(prefix="widget-perf-") as temp:
-        current = build(candidate, Path(temp) / "current")
+    # Windows virus scanners can briefly hold a test executable open after exit.
+    cleanup = {"ignore_cleanup_errors": True} if os.name == "nt" and sys.version_info >= (3, 10) else {}
+    with tempfile.TemporaryDirectory(prefix="widget-perf-", **cleanup) as temp:
+        current, current_legacy = build(candidate, Path(temp) / "current")
         if not candidate:
             # Exclude the real Windows drag and unrelated Node subprocess tests.
             subprocess.run([
                 current, "--quiet", "--skip", "dpi::tests::",
                 "--skip", "renewal_lookup::process::",
             ], cwd=ROOT, check=True, timeout=180)
-        previous = current if base == candidate else build(base, Path(temp) / "base")
+        if base == candidate:
+            previous, base_legacy = current, current_legacy
+        else:
+            previous, base_legacy = build(base, Path(temp) / "base")
+        report["legacy_adapted"] = current_legacy or base_legacy
         for case in [args.case] if args.case else CASES:
             pairs = []
             result = report["cases"][case] = {"pairs": pairs}
@@ -177,6 +186,11 @@ def verify(args, report):
 
 
 def job_summary(report, stream):
+    if report["status"] == "error":
+        print("Performance verification failed before a valid comparison. See the job log.", file=stream)
+        return
+    if report["legacy_adapted"]:
+        print("Legacy scanner comparison uses the current build settings and lockfile.", file=stream)
     print(f"### Scanner performance ({report['runs']} pairs per workload)", file=stream)
     print("| Workload | Metric | Base | Candidate | Paired change | Limit | Result |", file=stream)
     print("|---|---|---:|---:|---:|---:|---|", file=stream)
@@ -208,7 +222,7 @@ def main():
     report["status"] = ["passed", "regressed", "error"][status]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if status != 2 and os.environ.get("GITHUB_STEP_SUMMARY"):
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
             job_summary(report, stream)
     print(f"{report['status'].upper()} - {args.output}")
