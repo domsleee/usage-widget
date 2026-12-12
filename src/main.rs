@@ -12,6 +12,8 @@ mod dpi;
 mod estimate;
 mod estimate_history;
 mod limits;
+#[cfg(all(test, unix))]
+mod log_tests;
 #[cfg(target_os = "macos")]
 mod menubar;
 mod paths;
