@@ -1,5 +1,6 @@
 //! Recent transcript paths and sizes, shared by one provider's estimate and
 //! weekly spend. Both caches have their own cursor and may be at different offsets.
+use std::collections::HashMap;
 use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -13,7 +14,7 @@ fn log_root(home: &Path, [provider, folder]: [&str; 2]) -> PathBuf {
 }
 
 pub struct Logs {
-    pub files: Vec<(PathBuf, u64)>,
+    files: Vec<(PathBuf, u64)>,
     pub horizon: SystemTime,
 }
 
@@ -45,13 +46,33 @@ impl Logs {
         }
         Self { files, horizon }
     }
-}
 
-pub(crate) fn modified_since(path: &str, horizon: SystemTime) -> bool {
-    Path::new(path)
-        .metadata()
-        .and_then(|m| m.modified())
-        .is_ok_and(|m| m >= horizon)
+    /// Reuse the saved keys and the modification times checked during discovery.
+    /// Only look up a file again if it was missing from the directory walk.
+    pub fn scan<C: Default>(
+        &self,
+        cursors: &mut HashMap<String, C>,
+        mut visit: impl FnMut(&Path, u64, &mut C),
+    ) {
+        let mut previous = std::mem::take(cursors);
+        cursors.reserve(self.files.len());
+        for (path, size) in &self.files {
+            let key = path.to_string_lossy();
+            let (key, cursor) = previous
+                .remove_entry(key.as_ref())
+                .unwrap_or_else(|| (key.into_owned(), C::default()));
+            visit(path, *size, cursors.entry(key).or_insert(cursor));
+        }
+        // Preserve offsets if a directory was temporarily unreadable.
+        for (key, cursor) in previous {
+            if std::fs::metadata(&key)
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m >= self.horizon)
+            {
+                cursors.insert(key, cursor);
+            }
+        }
+    }
 }
 
 /// Feeds the complete lines after `offset` to `each`, one at a time so a large
@@ -83,6 +104,27 @@ pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_reuses_inventory_and_rechecks_only_missing_paths() {
+        // No real file backs this entry. A second metadata lookup would lose it.
+        let found = "found.jsonl".to_owned();
+        let missed = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let missing = format!("{missed}/removed.jsonl");
+        let mut cursors = HashMap::from([(found.clone(), 3), (missed.clone(), 4), (missing, 5)]);
+        let logs = Logs {
+            files: vec![(PathBuf::from(&found), 6)],
+            horizon: SystemTime::UNIX_EPOCH,
+        };
+        logs.scan(&mut cursors, |_, size, offset| {
+            assert_eq!(*offset, 3);
+            *offset = size;
+        });
+        assert_eq!(cursors, HashMap::from([(found, 6), (missed, 4)]));
+    }
 
     #[test]
     fn transcript_keys_match_existing_cursors() {

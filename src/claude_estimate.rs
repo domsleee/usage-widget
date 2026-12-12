@@ -8,7 +8,7 @@
 //! this machine (claude.ai, the desktop app, other devices) isn't seen.
 
 use crate::estimate::Tracker;
-use crate::logs::{CLAUDE_DIR, Logs, modified_since, read_lines};
+use crate::logs::{CLAUDE_DIR, Logs, read_lines};
 use crate::spend::{LocalUsage, WeekSpend};
 use crate::timeutil::parse_rfc3339;
 use serde::{Deserialize, Serialize};
@@ -206,20 +206,15 @@ impl State {
     /// New responses from transcripts that grew.
     fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for (path, size) in &logs.files {
-            let offset = self
-                .files
-                .entry(path.to_string_lossy().into_owned())
-                .or_default();
-            if *size < *offset {
+        logs.scan(&mut self.files, |path, size, offset| {
+            if size < *offset {
                 *offset = 0; // rewritten; `seen` stops it being counted twice
             }
-            if *size > *offset {
+            if size > *offset {
                 let seen = &mut self.seen;
                 *offset = read_lines(path, *offset, |line| parse_line(line, seen, &mut events));
             }
-        }
-        self.files.retain(|p, _| modified_since(p, logs.horizon));
+        });
         let cutoff = logs
             .horizon
             .duration_since(UNIX_EPOCH)

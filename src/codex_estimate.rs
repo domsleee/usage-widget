@@ -8,7 +8,7 @@
 //! cloud, other devices) makes it lag, so it's a guess and the widget marks it.
 
 use crate::estimate::Tracker;
-use crate::logs::{CODEX_DIR, Logs, modified_since, read_lines};
+use crate::logs::{CODEX_DIR, Logs, read_lines};
 use crate::spend::{LocalUsage, WeekSpend};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -212,23 +212,17 @@ impl State {
     /// file that shrank (rewritten) is read again from the start.
     fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for (path, size) in &logs.files {
-            let cursor = self
-                .files
-                .entry(path.to_string_lossy().into_owned())
-                .or_default();
-            if *size < cursor.offset {
+        logs.scan(&mut self.files, |path, size, cursor| {
+            if size < cursor.offset {
                 *cursor = Cursor::default();
             }
-            if *size > cursor.offset {
+            if size > cursor.offset {
                 let sessions = &mut self.sessions;
                 cursor.offset = read_lines(path, cursor.offset, |line| {
                     parse_line(line, cursor, sessions, &mut events)
                 });
             }
-        }
-        // Forget logs too old to matter so the state stays small.
-        self.files.retain(|p, _| modified_since(p, logs.horizon));
+        });
         let live: HashSet<&str> = self.files.values().map(|c| c.session.as_str()).collect();
         self.sessions.retain(|id, _| live.contains(id.as_str()));
         events
