@@ -2042,7 +2042,11 @@ fn compact_row(
             ui.label(RichText::new("!").size(11.5).strong().color(ERR))
                 .on_hover_text(&e.detail);
         }
-        resp.on_hover_ui(|ui| usage_hover(slot, precision).show(ui, &plan_summary(*p, slot)));
+        resp.on_hover_ui(|ui| {
+            let renewal = slot.cycle.as_ref().filter(|c| !c.date_only).map(|c| c.at);
+            repaint_at_tick(ui.ctx(), MinuteTick::Tooltip(renewal));
+            usage_hover(slot, precision).show(ui, &plan_summary(*p, slot));
+        });
     }
 }
 

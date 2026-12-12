@@ -148,6 +148,8 @@ fn window_countdown(secs: i64) -> String {
 pub enum MinuteTick {
     Age(i64),
     Countdown(i64),
+    /// Relative calendar dates, and an optional timed renewal shown with `short`.
+    Tooltip(Option<i64>),
 }
 
 impl MinuteTick {
@@ -166,6 +168,19 @@ impl MinuteTick {
             // A floor-rounded countdown drops from 01:00 to 00:59 at 3599s.
             Self::Countdown(reset) if reset >= now_secs + 60 => (reset - now_secs) % 60 + 1,
             Self::Countdown(_) => return Duration::from_secs(60),
+            Self::Tooltip(renewal) => {
+                // A wall-clock minute catches midnight even on a stationary hover.
+                let minute = 60 - now_secs.rem_euclid(60);
+                let remaining = renewal.unwrap_or_default() - now_secs;
+                let change = match remaining {
+                    86_400.. => remaining % 86_400 + 1,
+                    3600.. => remaining % 3600 + 1,
+                    120.. => remaining % 60 + 1,
+                    1.. => remaining, // "1m" persists until the renewal itself
+                    _ => minute,
+                };
+                minute.min(change)
+            }
         };
         Duration::from_secs(seconds as u64) - Duration::from_nanos(now.subsec_nanos().into())
     }
@@ -185,6 +200,29 @@ mod tests {
         assert_eq!(millis(MinuteTick::Countdown(143)), 750);
         assert_eq!(millis(MinuteTick::Countdown(202)), 59_750);
         assert_eq!(millis(MinuteTick::Countdown(142)), 60_000);
+    }
+
+    #[test]
+    fn tooltip_tracks_midnight_and_short_renewals() {
+        let midnight = Duration::from_millis(86_399_250);
+        assert_eq!(
+            MinuteTick::Tooltip(None).delay_at(midnight).as_millis(),
+            750
+        );
+        let now = Duration::from_millis(83_250);
+        let delay = |left| {
+            MinuteTick::Tooltip(Some(83 + left))
+                .delay_at(now)
+                .as_millis()
+        };
+        for left in [86_400, 3600, 120, 1] {
+            assert_ne!(short(left), short(left - 1));
+            assert_eq!(delay(left), 750);
+        }
+        assert_eq!(delay(122), 2750);
+        assert_eq!(delay(5), 4750);
+        assert_eq!(delay(60), 36_750);
+        assert_eq!(delay(0), 36_750);
     }
 
     #[test]
