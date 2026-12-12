@@ -16,6 +16,8 @@ mod limits;
 mod log_tests;
 mod logs;
 #[cfg(target_os = "macos")]
+mod mac_drag;
+#[cfg(target_os = "macos")]
 mod menubar;
 mod paths;
 mod providers;
@@ -2210,6 +2212,8 @@ impl eframe::App for App {
             // egui's drag threshold left the window trailing the cursor.
             let starting_drag = pressed_on_background(&ctx, &bg);
             if starting_drag {
+                #[cfg(target_os = "macos")]
+                mac_drag::start();
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             #[cfg(not(windows))]
@@ -2607,16 +2611,13 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
     let options = eframe::NativeOptions {
         persist_window: true,
         viewport,
-        // An accessory app: no Dock icon or Cmd+Tab entry; the menu bar icon
-        // stands in for them.
-        #[cfg(target_os = "macos")]
-        event_loop_builder: Some(Box::new(|builder| {
-            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-            builder.with_activation_policy(ActivationPolicy::Accessory);
-        })),
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(not(target_os = "macos"))]
+    use eframe::run_native;
+    #[cfg(target_os = "macos")]
+    use mac_drag::run_native;
+    run_native(
         "usage-widget",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, config, config_error)))),
