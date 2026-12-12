@@ -67,7 +67,10 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> { Some(home_dir()?.join("d
             code = path.read_text(encoding="utf-8")
             path.write_text(code.replace("std::env::home_dir()", "crate::paths::home_dir()"),
                             encoding="utf-8")
-    shutil.copy2(ROOT / "src/log_tests/checks.rs", src / "log_tests/checks.rs")
+    adapter = ROOT / "src/log_tests/checks.rs"
+    if "pub fn fractions(" in (src / "claude_estimate.rs").read_text(encoding="utf-8"):
+        adapter = ROOT / "scripts/perf_legacy.rs"
+    shutil.copy2(adapter, src / "log_tests/checks.rs")
 
 
 def snapshot(rev, tree):

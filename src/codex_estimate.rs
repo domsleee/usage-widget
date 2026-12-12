@@ -8,12 +8,14 @@
 //! cloud, other devices) makes it lag, so it's a guess and the widget marks it.
 
 use crate::estimate::Tracker;
+use crate::logs::{CODEX_DIR, Logs, read_lines};
+use crate::spend::{LocalUsage, WeekSpend};
+use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// The first scan looks this far back: the current week and the one before.
 const HISTORY: Duration = Duration::from_secs(15 * 86_400);
@@ -55,20 +57,39 @@ pub fn pricing() -> Value {
     })
 }
 
-/// The estimated share of the next point already used (0.0 to 0.99), given the
-/// server's whole `pct` for the weekly window that resets at `window`.
-pub fn fraction(
+/// Price weekly usage and optionally estimate the fraction above the server's
+/// whole percentage (0.0 to 0.99).
+pub fn usage(
     pct: f64,
     window: i64,
+    estimate: bool,
     plan: &str,
     observed_at: i64,
-) -> Result<Option<f64>, String> {
-    let mut state = State::load();
-    let mut events = state.scan();
+) -> LocalUsage<Option<f64>> {
+    let logs = std::cell::LazyCell::new(|| Logs::recent(CODEX_DIR, HISTORY));
+    let mut state = estimate.then(State::load).unwrap_or_default();
+    // Keep calibration separate from the scan position compared by WeekSpend.
+    let before = std::mem::take(&mut state.week);
+    let (mut events, api_spend) = WeekSpend::read(
+        "codex-spend.json",
+        Some(window),
+        estimate.then_some(&mut state),
+        |s| s.scan(&logs),
+        |e| {
+            let ts = crate::timeutil::parse_rfc3339(&e.ts)?;
+            Some((ts, e.credits * crate::providers::CODEX_USD_PER_CREDIT))
+        },
+    );
+    if !estimate {
+        return LocalUsage {
+            estimate: None,
+            api_spend,
+        };
+    }
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by(|a, b| a.ts.cmp(&b.ts));
     let mut batch = Batch {
-        before: state.week.clone(),
+        before,
         events,
         pct,
         window,
@@ -88,22 +109,10 @@ pub fn fraction(
         let _ = crate::estimate_history::append("codex", &received_at, &batch);
     }
     state.save();
-    Ok(result)
-}
-
-/// What this computer's Codex CLI use in the weekly window that resets at
-/// `window` would have cost in dollars, at the rate card's credit price.
-pub fn week_spend(window: i64) -> Option<f64> {
-    crate::spend::WeekSpend::update("codex-spend.json", window, |state: &mut State| {
-        state
-            .scan()
-            .iter()
-            .filter_map(|e| {
-                let ts = crate::timeutil::parse_rfc3339(&e.ts)?;
-                Some((ts, e.credits * crate::providers::CODEX_USD_PER_CREDIT))
-            })
-            .collect()
-    })
+    LocalUsage {
+        estimate: result,
+        api_spend,
+    }
 }
 
 /// One refresh: the tracker as it was before (`before`), the new log events and
@@ -145,7 +154,7 @@ impl Batch {
 
 /// Where the scan stopped in one session log, plus what it needs to turn the
 /// log's running totals into per-response usage.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Cursor {
     offset: u64,
@@ -170,7 +179,7 @@ struct Event {
     plan: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     files: HashMap<String, Cursor>,
@@ -194,96 +203,30 @@ impl State {
 
     fn save(&self) {
         let Some(path) = Self::path() else { return };
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = crate::paths::write_atomic(&path, &bytes);
-        }
+        let _ = crate::paths::write_json_atomic(&path, self);
     }
 
     /// New `token_count` events from recent session logs. Files are compared by
     /// size against where the last scan stopped, so a failed read is retried and a
     /// file that shrank (rewritten) is read again from the start.
-    fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = crate::paths::home_dir().map(|h| h.join(".codex").join("sessions")) else {
-            return Vec::new();
-        };
-        let horizon = SystemTime::now() - HISTORY;
+    fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for path in logs_under(&root) {
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            if meta.modified().map_or(true, |m| m < horizon) {
-                continue;
-            }
-            let cursor = self
-                .files
-                .entry(path.to_string_lossy().into_owned())
-                .or_default();
-            if meta.len() < cursor.offset {
+        let kinds = ["\"session_meta\"", "\"turn_context\"", "\"token_count\""].map(Finder::new);
+        let matches = |line: &[u8]| kinds.iter().any(|k| k.find(line).is_some());
+        logs.scan(&mut self.files, |path, size, cursor| {
+            if size < cursor.offset {
                 *cursor = Cursor::default();
             }
-            if meta.len() > cursor.offset {
+            if size > cursor.offset {
                 let sessions = &mut self.sessions;
-                cursor.offset = read_lines(&path, cursor.offset, |line| {
+                cursor.offset = read_lines(path, cursor.offset, matches, |line| {
                     parse_line(line, cursor, sessions, &mut events)
                 });
             }
-        }
-        // Forget logs too old to matter so the state stays small.
-        self.files.retain(|p, _| modified_since(p, horizon));
+        });
         let live: HashSet<&str> = self.files.values().map(|c| c.session.as_str()).collect();
         self.sessions.retain(|id, _| live.contains(id.as_str()));
         events
-    }
-}
-
-pub(crate) fn modified_since(path: &str, horizon: SystemTime) -> bool {
-    Path::new(path)
-        .metadata()
-        .and_then(|m| m.modified())
-        .is_ok_and(|m| m >= horizon)
-}
-
-/// Every `.jsonl` anywhere under `root`.
-pub(crate) fn logs_under(root: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![root.to_path_buf()];
-    let mut logs = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "jsonl") {
-                logs.push(path);
-            }
-        }
-    }
-    logs
-}
-
-/// Feeds the complete lines after `offset` to `each`, one at a time so a large
-/// log is never held in memory whole, leaving a half-written last line for the
-/// next scan. Returns the offset after the last complete line fed.
-pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -> u64 {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return offset;
-    };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return offset;
-    }
-    let mut reader = std::io::BufReader::new(file);
-    let mut pos = offset;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(_) if line.last() == Some(&b'\n') => {
-                pos += line.len() as u64;
-                each(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
-            }
-            // End of file, a half-written line, or a read error: stop here.
-            _ => return pos,
-        }
     }
 }
 
@@ -300,10 +243,6 @@ fn parse_line(
     sessions: &mut HashMap<String, [u64; 3]>,
     events: &mut Vec<Event>,
 ) {
-    let kinds = ["\"session_meta\"", "\"turn_context\"", "\"token_count\""];
-    if !kinds.iter().any(|k| line.contains(k)) {
-        return;
-    }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };

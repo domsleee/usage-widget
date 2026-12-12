@@ -14,6 +14,7 @@ mod estimate_history;
 mod limits;
 #[cfg(test)]
 mod log_tests;
+mod logs;
 #[cfg(target_os = "macos")]
 mod menubar;
 mod paths;

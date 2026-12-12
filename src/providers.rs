@@ -191,16 +191,6 @@ pub struct Usage {
     pub meters: Vec<Meter>,
 }
 
-/// See `Usage::api_spend`: priced from the local logs for the weekly window in
-/// `meters`, if there is one.
-fn week_api_spend(meters: &[Meter], spend: impl FnOnce(i64) -> Option<f64>) -> Option<f64> {
-    meters
-        .iter()
-        .find(|m| m.unit == Unit::Percent && m.label.as_deref() == Some("week"))
-        .and_then(|m| m.resets_at)
-        .and_then(spend)
-}
-
 /// A billing-cycle boundary; `verb` is "renews", "resets" or "ends".
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cycle {
@@ -1051,40 +1041,31 @@ fn claude_usage(
         });
     };
 
-    // Claude reports whole percents; estimate the part of the next one from local use.
+    let readings: Vec<_> = meters
+        .iter()
+        .filter(|m| m.unit == Unit::Percent && matches!(m.label.as_deref(), Some("5h" | "week")))
+        .filter_map(|m| Some((m.label.clone()?, m.used, m.resets_at?)))
+        .collect();
+    let source = if live_at.is_some() {
+        "statusline"
+    } else {
+        "usage_snapshot"
+    };
+    let local = crate::claude_estimate::usage(
+        &readings,
+        config.estimate,
+        data_at,
+        plan.as_deref().unwrap_or_default(),
+        source,
+    );
     let mut estimated = Vec::new();
-    let mut history_problem = None;
-    if config.estimate {
-        let plan = plan.clone().unwrap_or_default();
-        // Rounded: statusline figures carry float noise (55.00000000000001).
-        let readings: Vec<(String, f64, i64)> = meters
-            .iter()
-            .filter(|m| {
-                m.unit == Unit::Percent && matches!(m.label.as_deref(), Some("5h" | "week"))
-            })
-            .filter_map(|m| Some((m.label.clone()?, m.used, m.resets_at?)))
-            .collect();
-        let refs: Vec<(&str, f64, i64)> = readings
-            .iter()
-            .map(|(label, pct, window)| (label.as_str(), *pct, *window))
-            .collect();
-        let source = if live_at.is_some() {
-            "statusline"
-        } else {
-            "usage_snapshot"
-        };
-        let fractions = crate::claude_estimate::fractions(&refs, data_at, &plan, source)
-            .unwrap_or_else(|e| {
-                history_problem = Some(e);
-                vec![None; readings.len()]
-            });
-        for ((label, pct, _), fraction) in readings.iter().zip(fractions) {
-            if let Some(fraction) = fraction
-                && let Some(m) = meters.iter_mut().find(|m| m.label.as_ref() == Some(label))
-            {
-                m.used = pct.round() + fraction;
-                estimated.push(label.clone());
-            }
+    for ((label, pct, _), fraction) in readings.into_iter().zip(local.estimate) {
+        if let Some(fraction) = fraction
+            && let Some(m) = meters.iter_mut().find(|m| m.label.as_ref() == Some(&label))
+        {
+            // Statusline figures can carry float noise (55.00000000000001).
+            m.used = pct.round() + fraction;
+            estimated.push(label);
         }
     }
 
@@ -1103,10 +1084,6 @@ fn claude_usage(
         Some(e) => Some(note.map_or(format!("renewal: {e}"), |n| format!("{n} · renewal: {e}"))),
         None => note,
     };
-    let note = match history_problem {
-        Some(e) => Some(note.map_or_else(|| e.clone(), |n| format!("{n} · {e}"))),
-        None => note,
-    };
     Ok(Usage {
         personal: plan
             .as_deref()
@@ -1115,7 +1092,7 @@ fn claude_usage(
         cycle,
         note,
         estimated,
-        api_spend: week_api_spend(&meters, crate::claude_estimate::week_spend),
+        api_spend: local.api_spend,
         meters,
     })
 }
@@ -1562,33 +1539,29 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
         ));
     }
 
-    // Codex reports whole percents; estimate the part of the next one from local use.
     let mut estimated = Vec::new();
-    let mut note = None;
-    if estimate {
+    let mut api_spend = None;
+    if let Some(week) = meters
+        .iter_mut()
+        .find(|m| m.label.as_deref() == Some("week") && m.unit == Unit::Percent)
+        && let Some(window) = week.resets_at
+    {
         let plan_type = json["plan_type"].as_str().unwrap_or_default();
-        if let Some(week) = meters
-            .iter_mut()
-            .find(|m| m.label.as_deref() == Some("week") && m.unit == Unit::Percent)
-            && let Some(window) = week.resets_at
-        {
-            match crate::codex_estimate::fraction(week.used, window, plan_type, observed_at) {
-                Ok(Some(fraction)) => {
-                    week.used = week.used.round() + fraction.clamp(0.0, 0.99);
-                    estimated.extend(week.label.clone());
-                }
-                Ok(None) => {}
-                Err(e) => note = Some(e),
-            }
+        let local =
+            crate::codex_estimate::usage(week.used, window, estimate, plan_type, observed_at);
+        api_spend = local.api_spend;
+        if let Some(fraction) = local.estimate {
+            week.used = week.used.round() + fraction.clamp(0.0, 0.99);
+            estimated.extend(week.label.clone());
         }
     }
     Ok(Usage {
         personal,
         plan,
         cycle,
-        note,
+        note: None,
         estimated,
-        api_spend: week_api_spend(&meters, crate::codex_estimate::week_spend),
+        api_spend,
         meters,
     })
 }
