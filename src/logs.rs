@@ -22,7 +22,7 @@ impl Logs {
     pub fn recent(directory: [&str; 2], history: Duration) -> Self {
         let horizon = SystemTime::now() - history;
         let mut files = Vec::new();
-        let mut dirs: Vec<_> = std::env::home_dir()
+        let mut dirs: Vec<_> = crate::paths::home_dir()
             .map(|h| log_root(&h, directory))
             .into_iter()
             .collect();

@@ -1,7 +1,7 @@
 //! A tiny always-on-top, frameless, draggable widget that shows Copilot,
 //! Claude and Codex usage in dollars, refreshed every few minutes.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(test), not(debug_assertions)), windows_subsystem = "windows")]
 
 mod claude_estimate;
 mod claude_web;
@@ -12,7 +12,7 @@ mod dpi;
 mod estimate;
 mod estimate_history;
 mod limits;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod log_tests;
 mod logs;
 #[cfg(target_os = "macos")]
