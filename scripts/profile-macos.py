@@ -4,13 +4,13 @@
     cargo build --release --locked
     cp target/release/usage-widget target/widget-before
     # Make changes and rebuild, then run
-    python3 scripts/profile-macos.py target/widget-before target/release/usage-widget --save-mib 5
+    python3 scripts/profile-macos.py target/widget-before target/release/usage-widget
 
-Each run briefly opens a separate widget. Leave the pointer outside it.
-Use --seconds 75 to include clock changes. Add --cached-responses 100000 to
-exercise peak memory when both scanner caches already contain response IDs.
-The separate log benchmark runs
-without a window and checks the totals on every iteration.
+By default this runs the windowless usage command, which updates spend only.
+Add --cached-responses 100000 to exercise populated caches. To measure the GUI
+and both scanners, explicitly pass --show-window --save-mib 5. That opens a
+separate widget for each run. Use --seconds 75 to include clock changes.
+The log tests exercise both scanners without opening a window.
 
     cargo test --release --locked profile_logs -- --ignored --nocapture --test-threads=1
 """
@@ -78,13 +78,22 @@ def fixture(home, cached_responses=0):
     }) + "\n")
 
 
-def measure(binary, home, seconds, cached_responses):
-    fixture(home, cached_responses)
-    exe = shutil.copy2(binary, home / "usage-widget")
-    env = dict(
-        os.environ, HOME=str(home), TMPDIR=str(home),
-        USAGE_WIDGET_AUTO_UPDATE="0", USAGE_WIDGET_REFRESH_MINS="5",
-    )
+def measure_cli(exe, env, cache, cached_responses):
+    null = subprocess.DEVNULL
+    with subprocess.Popen([exe, "usage"], env=env, stdin=null, stdout=null) as process:
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, process.args)
+    spend = json.loads((cache / "claude-spend.json").read_text())
+    seen = spend["scan"]["seen"]
+    if spend["dollars"] != 5 or "test" not in seen or len(seen) != cached_responses + 1:
+        raise RuntimeError("The usage command did not process the fixture")
+    # Darwin reports ru_maxrss in bytes. This includes shared resident pages.
+    return usage.ru_maxrss / 2**20, (usage.ru_utime + usage.ru_stime) * 1000
+
+
+def measure_window(exe, env, cache, cached_responses, seconds):
     null = subprocess.DEVNULL  # A terminal makes a release build relaunch and detach.
     with subprocess.Popen([exe], env=env, stdin=null, stdout=null, stderr=null) as process:
         try:
@@ -97,7 +106,6 @@ def measure(binary, home, seconds, cached_responses):
                 after, mib, peak = sample(process)
                 memory.append(mib)
             idle = 100 * (after - cpu) / (time.monotonic() - start)
-            cache = home / "Library/Caches/usage-widget"
             spend = json.loads((cache / "claude-spend.json").read_text())
             estimate = json.loads((cache / "claude-estimate.json").read_text())
             if (spend["dollars"] != 5 or "test" not in estimate["seen"]
@@ -113,30 +121,42 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
+    parser.add_argument("--show-window", action="store_true", help="launch visible GUI instances")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=3, help="idle sample length per run")
     parser.add_argument("--cached-responses", type=int, default=0, help="preload both Claude caches")
-    parser.add_argument("--save-mib", type=float, help="fail below this median footprint saving")
+    parser.add_argument("--save-mib", type=float, help="fail below this median memory saving")
     args = parser.parse_args()
     if sys.platform != "darwin" or min(args.runs, args.seconds) < 1 or args.cached_responses < 0:
         parser.error("Requires macOS, positive runs and seconds, and a nonnegative cache size")
-    lib = c.CDLL(None)
-    timebase = (c.c_uint32 * 2)()
-    lib.mach_timebase_info(timebase)
+    if args.show_window:
+        lib = c.CDLL(None)
+        timebase = (c.c_uint32 * 2)()
+        lib.mach_timebase_info(timebase)
     results = [[], []]
     for run in range(args.runs):
         for i in [0, 1] if run % 2 == 0 else [1, 0]:
             binary = [args.before, args.after][i]
             with tempfile.TemporaryDirectory() as tmp:
-                mib, peak, startup, idle = measure(binary, Path(tmp), args.seconds, args.cached_responses)
-            results[i].append((mib, peak))
-            print(
-                f"{binary}   {mib:.2f} MiB   peak {peak:.2f} MiB   "
-                f"first 3s CPU {startup:.1f} ms   idle CPU {idle:.3f}%",
-                flush=True,
-            )
+                home = Path(tmp)
+                fixture(home, args.cached_responses)
+                exe = shutil.copy2(binary, home / "usage-widget")
+                env = dict(os.environ, HOME=tmp, TMPDIR=tmp, USAGE_WIDGET_AUTO_UPDATE="0",
+                           USAGE_WIDGET_REFRESH_MINS="5")
+                cache = home / "Library/Caches/usage-widget"
+                if args.show_window:
+                    result = measure_window(exe, env, cache, args.cached_responses, args.seconds)
+                    detail = "{:.2f} MiB   peak {:.2f} MiB   first 3s CPU {:.1f} ms   idle CPU {:.3f}%"
+                else:
+                    result = measure_cli(exe, env, cache, args.cached_responses)
+                    detail = "CLI peak RSS {:.2f} MiB   CPU {:.1f} ms"
+            results[i].append(result)
+            print(f"{binary}   {detail.format(*result)}", flush=True)
     before, after = [list(map(median, zip(*runs))) for runs in results]
     saved = before[0] - after[0]
-    print(f"Median physical footprint saving {saved:.2f} MiB, peak saving {before[1] - after[1]:.2f} MiB")
+    if args.show_window:
+        print(f"Median physical footprint saving {saved:.2f} MiB, peak saving {before[1] - after[1]:.2f} MiB")
+    else:
+        print(f"Median CLI peak RSS saving {saved:.2f} MiB, CPU saving {before[1] - after[1]:.1f} ms")
     if args.save_mib is not None and saved < args.save_mib:
         sys.exit(f"Expected at least {args.save_mib} MiB")
