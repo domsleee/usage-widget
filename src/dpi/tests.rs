@@ -9,6 +9,23 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::window::{Window, WindowId};
 
+mod profile;
+
+fn hidden_window(event_loop: &ActiveEventLoop, size: PhysicalSize<u32>) -> Window {
+    use winit::platform::windows::WindowAttributesExtWindows;
+    event_loop
+        .create_window(
+            Window::default_attributes()
+                .with_visible(false)
+                .with_active(false)
+                .with_skip_taskbar(true)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_inner_size(size),
+        )
+        .unwrap()
+}
+
 thread_local! {
     static PLACEMENTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -35,15 +52,7 @@ struct DragTest;
 
 impl ApplicationHandler for DragTest {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_visible(false)
-                    .with_decorations(false)
-                    .with_resizable(false)
-                    .with_inner_size(PhysicalSize::new(250, 100)),
-            )
-            .unwrap();
+        let window = hidden_window(event_loop, PhysicalSize::new(250, 100));
         let handle = crate::hwnd(&window).unwrap();
         let hwnd = handle as HWND;
         unsafe { assert_ne!(SetWindowSubclass(hwnd, Some(observe), 0, 0), 0) };
