@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-/// Settings: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS.
 /// Writes `bytes` beside `path` and renames it into place, so a crash or a
 /// second process saving at the same time never leaves a half-written file.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -19,6 +18,16 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         })
 }
 
+/// Keep scanner tests independent of HOME and Windows known folders.
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::log_tests::home() {
+        return Some(root);
+    }
+    std::env::home_dir()
+}
+
+/// Settings: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS.
 pub fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         known_folder(KnownFolder::RoamingAppData)
@@ -42,6 +51,10 @@ pub fn data_dir() -> Option<PathBuf> {
 /// App data kept on this machine: `%LOCALAPPDATA%` on Windows, the same folder
 /// as settings on macOS.
 pub fn data_local_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::log_tests::home() {
+        return Some(root.join("data"));
+    }
     if cfg!(windows) {
         known_folder(KnownFolder::LocalAppData)
     } else {
@@ -52,6 +65,10 @@ pub fn data_local_dir() -> Option<PathBuf> {
 /// Files that can be rebuilt: `%LOCALAPPDATA%` on Windows, `~/Library/Caches`
 /// on macOS.
 pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = crate::log_tests::home() {
+        return Some(root.join("cache"));
+    }
     if cfg!(windows) {
         known_folder(KnownFolder::LocalAppData)
     } else if cfg!(target_os = "macos") {

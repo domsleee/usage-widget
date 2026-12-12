@@ -203,7 +203,7 @@ impl State {
     /// size against where the last scan stopped, so a failed read is retried and a
     /// file that shrank (rewritten) is read again from the start.
     fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".codex").join("sessions")) else {
+        let Some(root) = crate::paths::home_dir().map(|h| h.join(".codex").join("sessions")) else {
             return Vec::new();
         };
         let horizon = SystemTime::now() - HISTORY;

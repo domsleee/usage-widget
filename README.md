@@ -86,6 +86,12 @@ Environment variables override the matching config settings:
 | `USAGE_WIDGET_OPACITY` | Window opacity, 20-100 | `85` |
 | `USAGE_WIDGET_AUTO_UPDATE` | `0` turns off automatic updates | on |
 
+## Performance checks
+
+Run `python scripts/verify_perf.py` on Windows or `python3 scripts/verify_perf.py`
+on macOS to check scanner CPU time, peak RAM and refresh time in the background.
+The [performance checks](docs/performance.md) use synthetic data and no model calls.
+
 ## Notes
 
 The usage numbers come from the same endpoints the CLIs and web settings pages use.

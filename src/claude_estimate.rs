@@ -192,7 +192,8 @@ impl State {
 
     /// New responses from transcripts that grew.
     fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".claude").join("projects")) else {
+        let Some(root) = crate::paths::home_dir().map(|h| h.join(".claude").join("projects"))
+        else {
             return Vec::new();
         };
         let now = SystemTime::now();
