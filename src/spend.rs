@@ -45,9 +45,7 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let shared = state.advance(window, estimate.as_deref_mut(), &scan, price);
-        if let Ok(bytes) = serde_json::to_vec(&state) {
-            let _ = crate::paths::write_atomic(&path, &bytes);
-        }
+        let _ = crate::paths::write_json_atomic(&path, &state);
         let events = match (estimate, shared) {
             (Some(cursor), Some(events)) => {
                 *cursor = state.scan;

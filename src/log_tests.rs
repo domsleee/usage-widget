@@ -205,6 +205,42 @@ fn independent_caches() {
 }
 
 #[test]
+fn invalid_cache_write_preserves_the_last_checkpoint() {
+    isolated(|home| {
+        let cache = home.join("checkpoint.json");
+        fs::write(&cache, b"{}").unwrap();
+        // JSON object keys cannot be tuples.
+        let invalid = std::collections::HashMap::from([((1, 2), 3)]);
+        assert!(paths::write_json_atomic(&cache, &invalid).is_err());
+        assert_eq!(fs::read(&cache).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(home).unwrap().count(), 2); // marker and original file
+    });
+}
+
+#[test]
+fn streamed_responses_in_later_refreshes_are_not_charged_again() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        logs.append(1, logs.now, "\n");
+        logs.check(week, true, 1.0);
+        logs.append(1, logs.now + 1, "\n");
+        logs.append(2, logs.now + 2, "\n");
+        logs.check(week, true, 2.0);
+        logs.check(week, true, 2.0);
+        assert_eq!(history_events("claude"), 2);
+        let path = paths::cache_dir()
+            .unwrap()
+            .join("usage-widget/claude-estimate.json");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            saved["seen"],
+            serde_json::json!({"1": logs.now + 1, "2": logs.now + 2})
+        );
+    });
+}
+
+#[test]
 fn filtered_transcripts_keep_context_and_advance_by_bytes() {
     isolated(|home| {
         let logs = Logs::new(home);
