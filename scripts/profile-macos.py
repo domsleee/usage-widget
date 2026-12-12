@@ -12,7 +12,7 @@ exercise peak memory when both scanner caches already contain response IDs.
 The separate log benchmark runs
 without a window and checks the totals on every iteration.
 
-    cargo test --release --locked profile_logs -- --ignored --nocapture
+    cargo test --release --locked profile_logs -- --ignored --nocapture --test-threads=1
 """
 import argparse
 import ctypes as c

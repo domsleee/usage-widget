@@ -155,7 +155,7 @@ fn check_refresh(home: &Path) {
     assert_eq!(history_events("codex"), 4);
 }
 
-fn profile(home: &Path) {
+fn profile(home: &Path, recent: bool) {
     let logs = Logs::new(home);
     let old = std::time::SystemTime::now() - Duration::from_secs(20 * 86400);
     for file in [&logs.claude, &logs.codex] {
@@ -163,10 +163,10 @@ fn profile(home: &Path) {
             let dir = file.parent().unwrap().join(d.to_string());
             fs::create_dir(&dir).unwrap();
             for i in 0..5 {
-                fs::File::create(dir.join(format!("{i}.jsonl")))
-                    .unwrap()
-                    .set_modified(old)
-                    .unwrap();
+                let file = fs::File::create(dir.join(format!("{i}.jsonl"))).unwrap();
+                if !recent {
+                    file.set_modified(old).unwrap();
+                }
             }
         }
     }
@@ -175,6 +175,9 @@ fn profile(home: &Path) {
     check();
     let mut count = 1;
     for growth in [0, 1000] {
+        if recent && growth != 0 {
+            break;
+        }
         let mut times = Vec::new();
         for _ in 0..21 {
             for _ in 0..growth {
@@ -187,8 +190,11 @@ fn profile(home: &Path) {
         }
         times.sort();
         println!(
-            "21 refreshes, {growth} new responses per provider, median {:?}, range {:?} to {:?}",
-            times[10], times[0], times[20]
+            "21 refreshes, {} recent files, {growth} new responses per provider, median {:?}, range {:?} to {:?}",
+            if recent { 2002 } else { 2 },
+            times[10],
+            times[0],
+            times[20]
         );
     }
 }
@@ -230,7 +236,42 @@ fn sharing_events_preserves_estimate_calibration() {
 #[test]
 #[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
 fn profile_logs() {
-    isolated(profile);
+    isolated(|home| profile(home, false));
+}
+
+#[test]
+#[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
+fn profile_logs_recent() {
+    isolated(|home| profile(home, true));
+}
+
+#[test]
+#[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
+fn profile_logs_large() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        // Each provider has 64 MiB of ordinary non-meter records.
+        let line = format!(
+            "{{\"type\":\"other\",\"content\":\"{}\"}}\n",
+            "x".repeat(16_384 - 30)
+        );
+        assert_eq!(line.len(), 16_384);
+        for path in [&logs.claude, &logs.codex] {
+            let mut file = std::io::BufWriter::new(
+                fs::File::create(path.with_file_name("extra.jsonl")).unwrap(),
+            );
+            for _ in 0..4096 {
+                file.write_all(line.as_bytes()).unwrap();
+            }
+            file.flush().unwrap();
+        }
+        let started = Instant::now();
+        check_refresh(home);
+        println!(
+            "128 MiB including first read, updates and rollover in {:?}",
+            started.elapsed()
+        );
+    });
 }
 
 #[test]
