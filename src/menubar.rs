@@ -4,6 +4,8 @@
 use crate::providers::Provider;
 use crate::{MenuAction, SIZES};
 use eframe::egui;
+use objc2_app_kit::NSAccessibility;
+use objc2_foundation::{MainThreadMarker, ns_string};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use tray_icon::menu::{
@@ -124,9 +126,14 @@ impl MenuBar {
             .with_menu(Box::new(menu))
             .with_icon(icon()?)
             .with_icon_as_template(true)
-            .with_tooltip("usage-widget")
             .build()
             .map_err(|e| e.to_string())?;
+        // Name the icon for VoiceOver without a tooltip that can linger on screen.
+        if let Some(mtm) = MainThreadMarker::new()
+            && let Some(button) = tray.ns_status_item().and_then(|item| item.button(mtm))
+        {
+            button.setAccessibilityLabel(Some(ns_string!("Usage Widget")));
+        }
         Ok(Self {
             _tray: tray,
             toggle,
