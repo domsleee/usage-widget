@@ -9,7 +9,9 @@ fn isolated(run: impl FnOnce(&Path)) {
     if let Some(dir) = std::env::var_os("WIDGET_TEST_HOME") {
         let dir = PathBuf::from(dir);
         assert_eq!(std::env::home_dir().unwrap(), dir);
-        return run(&dir);
+        run(&dir);
+        fs::write(dir.join("complete"), []).unwrap();
+        return;
     }
     let thread = std::thread::current();
     let name = thread.name().unwrap();
@@ -23,7 +25,7 @@ fn isolated(run: impl FnOnce(&Path)) {
         .env("XDG_DATA_HOME", root.join("data"))
         .env("WIDGET_TEST_HOME", &root)
         .status();
-    let ran = root.join(".claude/projects").exists();
+    let ran = root.join("complete").exists();
     fs::remove_dir_all(&root).unwrap();
     assert!(result.unwrap().success() && ran);
 }
@@ -80,24 +82,16 @@ impl Logs {
 
     // Each response costs $5 for Claude and $4 for Codex.
     fn check(&self, week: i64, estimate: bool, count: f64) {
-        let claude = claude_estimate::logs();
-        let codex = codex_estimate::logs();
-        if estimate {
-            claude_estimate::fractions(
-                &claude,
-                &[("week", 20.0, week)],
-                self.now,
-                "Pro",
-                "statusline",
-            )
-            .unwrap();
-            codex_estimate::fraction(&codex, 20.0, week, "pro", self.now).unwrap();
-        }
-        assert_eq!(
-            claude_estimate::week_spend(&claude, week),
-            Some(count * 5.0)
+        let claude = claude_estimate::usage(
+            &[("week".into(), 20.0, week)],
+            estimate,
+            self.now,
+            "Pro",
+            "statusline",
         );
-        assert_eq!(codex_estimate::week_spend(&codex, week), Some(count * 4.0));
+        let codex = codex_estimate::usage(20.0, week, estimate, "pro", self.now);
+        assert_eq!(claude.api_spend, Some(count * 5.0));
+        assert_eq!(codex.api_spend, Some(count * 4.0));
     }
 }
 
@@ -161,18 +155,24 @@ fn profile(home: &Path) {
     logs.append(1, logs.now, "\n");
     let check = || logs.check(logs.now + 3600, true, 1.0);
     check();
-    let mut times: Vec<_> = (0..21)
-        .map(|_| {
+    let mut count = 1;
+    for growth in [0, 1000] {
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            for _ in 0..growth {
+                count += 1;
+                logs.append(count, logs.now, "\n");
+            }
             let started = Instant::now();
-            check();
-            started.elapsed()
-        })
-        .collect();
-    times.sort();
-    println!(
-        "21 warm refreshes, median {:?}, range {:?} to {:?}",
-        times[10], times[0], times[20]
-    );
+            logs.check(logs.now + 3600, true, count as f64);
+            times.push(started.elapsed());
+        }
+        times.sort();
+        println!(
+            "21 refreshes, {growth} new responses per provider, median {:?}, range {:?} to {:?}",
+            times[10], times[0], times[20]
+        );
+    }
 }
 
 #[test]
@@ -184,4 +184,33 @@ fn independent_caches() {
 #[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
 fn profile_logs() {
     isolated(profile);
+}
+
+#[test]
+fn reads_aligned_logs_once() {
+    isolated(|_| {
+        let reads = std::cell::Cell::new(0);
+        let week = now_unix() + 3600;
+        let refresh = |cursor: Option<&mut u64>| {
+            crate::spend::WeekSpend::read(
+                "test-spend.json",
+                Some(week),
+                cursor,
+                |offset| {
+                    reads.set(reads.get() + 1);
+                    *offset += 1;
+                    vec![*offset]
+                },
+                |_| Some((week - 60, 1.0)),
+            )
+        };
+        let mut estimate = 0;
+        assert_eq!(refresh(Some(&mut estimate)), (vec![1], Some(1.0)));
+        assert_eq!(reads.get(), 1);
+        assert_eq!(estimate, 1);
+        assert_eq!(refresh(None), (vec![], Some(2.0)));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(refresh(Some(&mut estimate)), (vec![2], Some(3.0)));
+        assert_eq!(reads.get(), 4);
+    });
 }

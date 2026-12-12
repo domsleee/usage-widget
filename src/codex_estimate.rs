@@ -9,6 +9,7 @@
 
 use crate::estimate::Tracker;
 use crate::logs::{Logs, modified_since, read_lines};
+use crate::spend::{LocalUsage, WeekSpend};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -55,25 +56,39 @@ pub fn pricing() -> Value {
     })
 }
 
-pub fn logs() -> Logs {
-    Logs::recent(".codex/sessions", HISTORY)
-}
-
-/// The estimated share of the next point already used (0.0 to 0.99), given the
-/// server's whole `pct` for the weekly window that resets at `window`.
-pub fn fraction(
-    logs: &Logs,
+/// Price weekly usage and optionally estimate the fraction above the server's
+/// whole percentage (0.0 to 0.99).
+pub fn usage(
     pct: f64,
     window: i64,
+    estimate: bool,
     plan: &str,
     observed_at: i64,
-) -> Result<Option<f64>, String> {
-    let mut state = State::load();
-    let mut events = state.scan(logs);
+) -> LocalUsage<Option<f64>> {
+    let logs = std::cell::LazyCell::new(|| Logs::recent(".codex/sessions", HISTORY));
+    let mut state = estimate.then(State::load).unwrap_or_default();
+    // Keep calibration separate from the scan position compared by WeekSpend.
+    let before = std::mem::take(&mut state.week);
+    let (mut events, api_spend) = WeekSpend::read(
+        "codex-spend.json",
+        Some(window),
+        estimate.then_some(&mut state),
+        |s| s.scan(&logs),
+        |e| {
+            let ts = crate::timeutil::parse_rfc3339(&e.ts)?;
+            Some((ts, e.credits * crate::providers::CODEX_USD_PER_CREDIT))
+        },
+    );
+    if !estimate {
+        return LocalUsage {
+            estimate: None,
+            api_spend,
+        };
+    }
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by(|a, b| a.ts.cmp(&b.ts));
     let mut batch = Batch {
-        before: state.week.clone(),
+        before,
         events,
         pct,
         window,
@@ -93,22 +108,10 @@ pub fn fraction(
         let _ = crate::estimate_history::append("codex", &received_at, &batch);
     }
     state.save();
-    Ok(result)
-}
-
-/// What this computer's Codex CLI use in the weekly window that resets at
-/// `window` would have cost in dollars, at the rate card's credit price.
-pub fn week_spend(logs: &Logs, window: i64) -> Option<f64> {
-    crate::spend::WeekSpend::update("codex-spend.json", window, |state: &mut State| {
-        state
-            .scan(logs)
-            .iter()
-            .filter_map(|e| {
-                let ts = crate::timeutil::parse_rfc3339(&e.ts)?;
-                Some((ts, e.credits * crate::providers::CODEX_USD_PER_CREDIT))
-            })
-            .collect()
-    })
+    LocalUsage {
+        estimate: result,
+        api_spend,
+    }
 }
 
 /// One refresh: the tracker as it was before (`before`), the new log events and
@@ -150,7 +153,7 @@ impl Batch {
 
 /// Where the scan stopped in one session log, plus what it needs to turn the
 /// log's running totals into per-response usage.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Cursor {
     offset: u64,
@@ -175,7 +178,7 @@ struct Event {
     plan: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     files: HashMap<String, Cursor>,

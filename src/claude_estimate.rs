@@ -9,6 +9,7 @@
 
 use crate::estimate::Tracker;
 use crate::logs::{Logs, modified_since, read_lines};
+use crate::spend::{LocalUsage, WeekSpend};
 use crate::timeutil::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,30 +61,42 @@ pub fn pricing() -> Value {
     })
 }
 
-pub fn logs() -> Logs {
-    Logs::recent(".claude/projects", HISTORY)
-}
-
-/// For each `(label, whole percent, window reset time)` reading, taken at
-/// `observed_at`, the estimated share of the next point already used.
-pub fn fractions(
-    logs: &Logs,
-    readings: &[(&str, f64, i64)],
+/// Estimate each whole percentage and price the same local usage for the week.
+pub fn usage(
+    readings: &[(String, f64, i64)],
+    estimate: bool,
     observed_at: i64,
     plan: &str,
     source: &str,
-) -> Result<Vec<Option<f64>>, String> {
-    let mut state = State::load();
-    let mut events = state.scan(logs);
+) -> LocalUsage<Vec<Option<f64>>> {
+    let window = readings
+        .iter()
+        .find(|(label, _, _)| label == "week")
+        .map(|r| r.2);
+    let logs = std::cell::LazyCell::new(|| Logs::recent(".claude/projects", HISTORY));
+    let mut state = estimate.then(State::load).unwrap_or_default();
+    // Calibration belongs to the estimator alone. Leave only the scanner
+    // position (including deduplication) for comparison with the spend cache.
+    let before = std::mem::take(&mut state.windows);
+    let (mut events, api_spend) = WeekSpend::read(
+        "claude-spend.json",
+        window,
+        estimate.then_some(&mut state),
+        |s| s.scan(&logs),
+        |e| Some((e.ts, e.cost)),
+    );
+    if !estimate {
+        return LocalUsage {
+            estimate: Vec::new(),
+            api_spend,
+        };
+    }
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by_key(|e| e.ts);
     let mut batch = Batch {
-        before: state.windows.clone(),
+        before,
         events,
-        readings: readings
-            .iter()
-            .map(|&(label, pct, window)| (label.to_string(), pct, window))
-            .collect(),
+        readings: readings.to_vec(),
         source_at: observed_at,
         source: source.to_string(),
         plan: plan.to_string(),
@@ -103,15 +116,10 @@ pub fn fractions(
         let _ = crate::estimate_history::append("claude", &received_at, &batch);
     }
     state.save();
-    Ok(result)
-}
-
-/// What this computer's Claude Code use in the weekly window that resets at
-/// `window` would have cost at API prices, in dollars.
-pub fn week_spend(logs: &Logs, window: i64) -> Option<f64> {
-    crate::spend::WeekSpend::update("claude-spend.json", window, |state: &mut State| {
-        state.scan(logs).iter().map(|e| (e.ts, e.cost)).collect()
-    })
+    LocalUsage {
+        estimate: result,
+        api_spend,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,7 +172,7 @@ struct Event {
     cost: f64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     /// Where the last scan stopped in each transcript.
