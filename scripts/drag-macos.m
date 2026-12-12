@@ -37,6 +37,10 @@ static void post(CGEventType type, CGPoint point) {
 }
 
 static int drag(pid_t pid) {
+    if (!CGPreflightPostEventAccess()) {
+        fprintf(stderr, "Drag needs Accessibility access to post mouse events\n");
+        return 1;
+    }
     NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, 0));
     NSDictionary *widget = nil;
     for (NSDictionary *w in windows) {
@@ -60,12 +64,13 @@ static int drag(pid_t pid) {
         }
     }
     CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
-    if (!CGPreflightPostEventAccess() || interrupted ||
+    if (interrupted ||
         CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 2 ||
         CGEventSourceButtonState(state, kCGMouseButtonLeft) || CGEventSourceButtonState(state, kCGMouseButtonRight) ||
+        CGEventSourceButtonState(state, kCGMouseButtonCenter) ||
         (CGEventSourceFlagsState(state) & (kCGEventFlagMaskControl | kCGEventFlagMaskCommand |
                                            kCGEventFlagMaskAlternate | kCGEventFlagMaskShift))) {
-        fprintf(stderr, "Drag needs Accessibility access and an idle pointer and keyboard\n");
+        fprintf(stderr, "Drag skipped because the pointer or keyboard is active\n");
         return 1;
     }
 

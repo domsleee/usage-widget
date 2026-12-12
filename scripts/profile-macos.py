@@ -100,11 +100,7 @@ def measure_cli(exe, env, cache, cached_responses):
     return usage.ru_maxrss / 2**20, (usage.ru_utime + usage.ru_stime) * 1000
 
 
-def measure_window(exe, env, cache, cached_responses, seconds, drag):
-    if drag:
-        driver = exe.parent / "drag"
-        subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", "-framework", "CoreGraphics",
-                        Path(__file__).with_name("drag-macos.m"), "-o", driver], check=True)
+def measure_window(exe, env, cache, cached_responses, seconds, driver):
     null = subprocess.DEVNULL  # A terminal makes a release build relaunch and detach.
     with subprocess.Popen([exe], env=env, stdin=null, stdout=null, stderr=null) as process:
         try:
@@ -124,39 +120,20 @@ def measure_window(exe, env, cache, cached_responses, seconds, drag):
                     or spend["scan"]["seen"] != estimate["seen"]):
                 raise RuntimeError("The widget did not process the fixture")
             result = median(memory), peak, cpu * 1000, idle
-            if drag:
+            if driver:
                 start_cpu, _, _ = sample(process)
-                output = subprocess.check_output([driver, str(process.pid)])
+                run = subprocess.run([driver, str(process.pid)], stdout=subprocess.PIPE)
+                if run.returncode:
+                    sys.exit("No drag comparison recorded")
                 drag_cpu = (sample(process)[0] - start_cpu) * 1000
-                changes, error = output.split()
+                changes, error = run.stdout.split()
                 result += drag_cpu, int(changes), float(error)
             return result
         finally:
             process.terminate()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("before", type=Path)
-    parser.add_argument("after", type=Path)
-    parser.add_argument("--show-window", action="store_true", help="launch visible GUI instances")
-    parser.add_argument("--drag", action="store_true", help="move the system pointer to drag each test widget")
-    parser.add_argument("--save-drag-cpu", type=float, help="required median drag CPU reduction in percent")
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--seconds", type=int, default=3, help="idle sample length per run")
-    parser.add_argument("--cached-responses", type=int, default=0, help="preload both Claude caches")
-    parser.add_argument("--save-mib", type=float, help="fail below this median memory saving")
-    args = parser.parse_args()
-    if sys.platform != "darwin" or min(args.runs, args.seconds) < 1 or args.cached_responses < 0:
-        parser.error("Requires macOS, positive runs and seconds, and a nonnegative cache size")
-    if args.drag and not args.show_window:
-        parser.error("--drag requires --show-window")
-    if args.save_drag_cpu is not None and not args.drag:
-        parser.error("--save-drag-cpu requires --drag")
-    if args.show_window:
-        lib = c.CDLL(None)
-        timebase = (c.c_uint32 * 2)()
-        lib.mach_timebase_info(timebase)
+def compare(args, driver):
     results = [[], []]
     for run in range(args.runs):
         for i in [0, 1] if run % 2 == 0 else [1, 0]:
@@ -169,7 +146,7 @@ if __name__ == "__main__":
                            USAGE_WIDGET_REFRESH_MINS="5")
                 cache = home / "Library/Caches/usage-widget"
                 if args.show_window:
-                    result = measure_window(exe, env, cache, args.cached_responses, args.seconds, args.drag)
+                    result = measure_window(exe, env, cache, args.cached_responses, args.seconds, driver)
                     detail = "{:.2f} MiB   peak {:.2f} MiB   first 3s CPU {:.1f} ms   idle CPU {:.3f}%"
                     if args.drag:
                         detail += "   drag CPU {:.1f} ms   {} moves   p95 error {:.1f} pt"
@@ -191,3 +168,35 @@ if __name__ == "__main__":
         print(f"Median CLI peak RSS saving {saved:.2f} MiB, CPU saving {before[1] - after[1]:.1f} ms")
     if args.save_mib is not None and saved < args.save_mib:
         sys.exit(f"Expected at least {args.save_mib} MiB")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    parser.add_argument("--show-window", action="store_true", help="launch visible GUI instances")
+    parser.add_argument("--drag", action="store_true", help="move the system pointer to drag each test widget")
+    parser.add_argument("--save-drag-cpu", type=float, help="required median drag CPU reduction in percent")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--seconds", type=int, default=3, help="idle sample length per run")
+    parser.add_argument("--cached-responses", type=int, default=0, help="preload both Claude caches")
+    parser.add_argument("--save-mib", type=float, help="fail below this median memory saving")
+    args = parser.parse_args()
+    if sys.platform != "darwin" or min(args.runs, args.seconds) < 1 or args.cached_responses < 0:
+        parser.error("Requires macOS, positive runs and seconds, and a nonnegative cache size")
+    if args.drag and not args.show_window:
+        parser.error("--drag requires --show-window")
+    if args.save_drag_cpu is not None and not (args.drag and 0 <= args.save_drag_cpu <= 100):
+        parser.error("--save-drag-cpu requires --drag and a percentage between 0 and 100")
+    if args.show_window:
+        lib = c.CDLL(None)
+        timebase = (c.c_uint32 * 2)()
+        lib.mach_timebase_info(timebase)
+    if args.drag:
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = Path(tmp) / "drag"
+            subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", "-framework", "CoreGraphics",
+                            Path(__file__).with_name("drag-macos.m"), "-o", driver], check=True)
+            compare(args, driver)
+    else:
+        compare(args, None)
