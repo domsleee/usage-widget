@@ -16,6 +16,8 @@ mod limits;
 mod log_tests;
 mod logs;
 #[cfg(target_os = "macos")]
+mod mac_drag;
+#[cfg(target_os = "macos")]
 mod menubar;
 mod paths;
 mod providers;
@@ -2097,6 +2099,11 @@ fn refresh_button(ui: &mut egui::Ui, tooltip: &str, error: bool) -> bool {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        mac_drag::finish_input(ctx, input);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, MINIMIZED_KEY, &self.minimized);
         eframe::set_value(storage, RATIOS_KEY, &self.ratios);
@@ -2210,6 +2217,8 @@ impl eframe::App for App {
             // egui's drag threshold left the window trailing the cursor.
             let starting_drag = pressed_on_background(&ctx, &bg);
             if starting_drag {
+                #[cfg(target_os = "macos")]
+                mac_drag::start();
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             #[cfg(not(windows))]
@@ -2607,16 +2616,13 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
     let options = eframe::NativeOptions {
         persist_window: true,
         viewport,
-        // An accessory app: no Dock icon or Cmd+Tab entry; the menu bar icon
-        // stands in for them.
-        #[cfg(target_os = "macos")]
-        event_loop_builder: Some(Box::new(|builder| {
-            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-            builder.with_activation_policy(ActivationPolicy::Accessory);
-        })),
         ..Default::default()
     };
-    eframe::run_native(
+    #[cfg(not(target_os = "macos"))]
+    use eframe::run_native;
+    #[cfg(target_os = "macos")]
+    use mac_drag::run_native;
+    run_native(
         "usage-widget",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, config, config_error)))),
@@ -3708,14 +3714,13 @@ mod display_tests {
     ) -> Vec<ViewportCommand> {
         // eframe's windowless stand-in, as egui_kittest uses for testing apps.
         let mut frame = eframe::Frame::_new_kittest();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
-                events,
-                ..Default::default()
-            },
-            |root| eframe::App::ui(app, root, &mut frame),
-        );
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        let mut output = ctx.run_ui(input, |root| eframe::App::ui(app, root, &mut frame));
         output.textures_delta.clear();
         output
             .viewport_output
@@ -3729,6 +3734,16 @@ mod display_tests {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(widget_style);
         ctx
+    }
+
+    fn widget_size(app: &mut App) -> Vec2 {
+        ui_commands(&widget_ctx(), app, Vec2::splat(400.0), vec![])
+            .into_iter()
+            .find_map(|c| match c {
+                ViewportCommand::InnerSize(size) => Some(size),
+                _ => None,
+            })
+            .unwrap()
     }
 
     fn primary(pos: Pos2, pressed: bool) -> egui::Event {
@@ -3760,6 +3775,54 @@ mod display_tests {
         sent
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_drag_without_mouse_up_preserves_hover_click_and_next_drag() {
+        use winit::event::WindowEvent;
+        let ctx = widget_ctx();
+        let (mut app, _updates, refresh_rx) = App::for_test(vec![Provider::Claude]);
+        app.slots.insert(Provider::Claude, personal_slot());
+        let size = widget_size(&mut app);
+        let start = Pos2::new(35.0, 1.0);
+        let inset = f32::from(MARGIN) + 6.5;
+        let refresh = Pos2::new(inset, size.y - inset);
+        let down = |pos| vec![egui::Event::PointerMoved(pos), primary(pos, true)];
+        let mut draw = |events| ui_commands(&ctx, &mut app, size, events);
+        draw(vec![]);
+        assert!(draw(down(start)).contains(&ViewportCommand::StartDrag));
+        // AppKit consumed mouse-up. The next motion sees the button up.
+        assert!(!mac_drag::skip_motion(
+            &WindowEvent::Moved((240, 0).into()),
+            || false
+        ));
+        draw(vec![egui::Event::PointerMoved(refresh)]);
+        assert!(
+            !ctx.input(|i| i.pointer.primary_down()),
+            "stuck primary button"
+        );
+        assert!(ctx.dragged_id().is_none());
+        let hovered = ctx.interaction_snapshot(|i| i.hovered.clone());
+        assert!(
+            hovered.iter().any(|id| ctx
+                .read_response(*id)
+                .is_some_and(|r| r.rect.contains(refresh) && r.sense == Sense::click())),
+            "refresh button did not receive hover"
+        );
+        assert!(!draw(down(refresh)).contains(&ViewportCommand::StartDrag));
+        draw(vec![primary(refresh, false)]);
+        assert_eq!(refresh_rx.try_recv().unwrap(), RefreshRequest::All);
+        assert!(draw(down(start)).contains(&ViewportCommand::StartDrag));
+
+        // The next click can also arrive in one frame without an earlier hover.
+        assert!(!mac_drag::skip_motion(&WindowEvent::Focused(false), || {
+            false
+        }));
+        let mut click = down(refresh);
+        click.push(primary(refresh, false));
+        assert!(!draw(click).contains(&ViewportCommand::StartDrag));
+        assert_eq!(refresh_rx.try_recv().unwrap(), RefreshRequest::All);
+    }
+
     /// The whole window is a drag handle, margins and corners included (the
     /// handle used to stop at the content, so the edges didn't drag). The drag
     /// starts on the press, before the cursor moves, so the window doesn't trail
@@ -3771,13 +3834,7 @@ mod display_tests {
         for minimized in [false, true] {
             app.minimized = minimized;
             // The size the widget asks for, so the probes sit at its real edges.
-            let size = ui_commands(&widget_ctx(), &mut app, Vec2::splat(400.0), vec![])
-                .into_iter()
-                .find_map(|c| match c {
-                    ViewportCommand::InnerSize(size) => Some(size),
-                    _ => None,
-                })
-                .unwrap();
+            let size = widget_size(&mut app);
             let centre = (size / 2.0).to_pos2();
             // Half a point in: egui's 5pt hit radius used to cover all but the
             // outer 1pt of the 6pt minimized margin.
