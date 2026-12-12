@@ -92,6 +92,9 @@ Run `python scripts/verify_perf.py` on Windows or `python3 scripts/verify_perf.p
 on macOS to check scanner CPU time, peak RAM and refresh time in the background.
 The [performance checks](docs/performance.md) use synthetic data and no model calls.
 
+The [Windows drag check](docs/drag-performance.md) measures movement and drawing
+in a hidden window without moving the pointer or taking focus.
+
 ## Notes
 
 The usage numbers come from the same endpoints the CLIs and web settings pages use.
