@@ -4,17 +4,25 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+pub const CLAUDE_DIR: [&str; 2] = [".claude", "projects"];
+pub const CODEX_DIR: [&str; 2] = [".codex", "sessions"];
+
+fn log_root(home: &Path, [provider, folder]: [&str; 2]) -> PathBuf {
+    // Stored offsets use native separators, including between these components.
+    home.join(provider).join(folder)
+}
+
 pub struct Logs {
     pub files: Vec<(PathBuf, u64)>,
     pub horizon: SystemTime,
 }
 
 impl Logs {
-    pub fn recent(directory: &str, history: Duration) -> Self {
+    pub fn recent(directory: [&str; 2], history: Duration) -> Self {
         let horizon = SystemTime::now() - history;
         let mut files = Vec::new();
         let mut dirs: Vec<_> = std::env::home_dir()
-            .map(|h| h.join(directory))
+            .map(|h| log_root(&h, directory))
             .into_iter()
             .collect();
         while let Some(dir) = dirs.pop() {
@@ -68,6 +76,24 @@ pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -
             }
             // End of file, a half-written line, or a read error: stop here.
             _ => return pos,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_keys_match_existing_cursors() {
+        let home = Path::new(r"C:\Users\dom");
+        for (dir, legacy) in [
+            (CLAUDE_DIR, home.join(".claude").join("projects")),
+            (CODEX_DIR, home.join(".codex").join("sessions")),
+        ] {
+            // The persisted keys are strings. Path equality ignores separator differences.
+            let key = log_root(home, dir).join("session.jsonl");
+            assert_eq!(key.as_os_str(), legacy.join("session.jsonl").as_os_str());
         }
     }
 }

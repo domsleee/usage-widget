@@ -8,7 +8,7 @@
 //! this machine (claude.ai, the desktop app, other devices) isn't seen.
 
 use crate::estimate::Tracker;
-use crate::logs::{Logs, modified_since, read_lines};
+use crate::logs::{CLAUDE_DIR, Logs, modified_since, read_lines};
 use crate::spend::{LocalUsage, WeekSpend};
 use crate::timeutil::parse_rfc3339;
 use serde::{Deserialize, Serialize};
@@ -73,7 +73,7 @@ pub fn usage(
         .iter()
         .find(|(label, _, _)| label == "week")
         .map(|r| r.2);
-    let logs = std::cell::LazyCell::new(|| Logs::recent(".claude/projects", HISTORY));
+    let logs = std::cell::LazyCell::new(|| Logs::recent(CLAUDE_DIR, HISTORY));
     let mut state = estimate.then(State::load).unwrap_or_default();
     // Calibration belongs to the estimator alone. Leave only the scanner
     // position (including deduplication) for comparison with the spend cache.

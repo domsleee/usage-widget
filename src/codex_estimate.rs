@@ -8,7 +8,7 @@
 //! cloud, other devices) makes it lag, so it's a guess and the widget marks it.
 
 use crate::estimate::Tracker;
-use crate::logs::{Logs, modified_since, read_lines};
+use crate::logs::{CODEX_DIR, Logs, modified_since, read_lines};
 use crate::spend::{LocalUsage, WeekSpend};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,7 +65,7 @@ pub fn usage(
     plan: &str,
     observed_at: i64,
 ) -> LocalUsage<Option<f64>> {
-    let logs = std::cell::LazyCell::new(|| Logs::recent(".codex/sessions", HISTORY));
+    let logs = std::cell::LazyCell::new(|| Logs::recent(CODEX_DIR, HISTORY));
     let mut state = estimate.then(State::load).unwrap_or_default();
     // Keep calibration separate from the scan position compared by WeekSpend.
     let before = std::mem::take(&mut state.week);
