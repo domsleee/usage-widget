@@ -353,6 +353,54 @@ fn profile_logs_large() {
 }
 
 #[test]
+#[ignore = "run with cargo test --release profile_logs -- --ignored --nocapture"]
+fn profile_logs_populated() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        let cache = paths::cache_dir().unwrap().join("usage-widget");
+        fs::create_dir_all(&cache).unwrap();
+        // Stream the fixture so constructing it doesn't dominate peak memory.
+        for kind in ["estimate", "spend"] {
+            let path = cache.join(format!("claude-{kind}.json"));
+            let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
+            if kind == "spend" {
+                write!(file, r#"{{"window":{week},"dollars":0,"scan":"#).unwrap();
+            }
+            file.write_all(b"{\"seen\":{").unwrap();
+            for i in 0..100_000 {
+                if i > 0 {
+                    file.write_all(b",").unwrap();
+                }
+                write!(file, r#""msg_{i:024x}":{}"#, logs.now).unwrap();
+            }
+            file.write_all(if kind == "spend" { b"}}}" } else { b"}}" })
+                .unwrap();
+            file.flush().unwrap();
+        }
+        logs.append(1, logs.now, "\n");
+        let start = Instant::now();
+        logs.check(week, true, 1.0);
+        let first = start.elapsed();
+        let start = Instant::now();
+        logs.check(week, true, 1.0);
+        let idle = start.elapsed();
+        assert_eq!(history_events("claude"), 1);
+        for kind in ["estimate", "spend"] {
+            assert!(
+                cache
+                    .join(format!("claude-{kind}.json"))
+                    .metadata()
+                    .unwrap()
+                    .len()
+                    > 4_000_000
+            );
+        }
+        println!("100,000 saved response IDs, one new response {first:?}, unchanged {idle:?}");
+    });
+}
+
+#[test]
 fn reads_aligned_logs_once() {
     isolated(|_| {
         let reads = std::cell::Cell::new(0);
