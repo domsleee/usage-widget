@@ -1367,7 +1367,7 @@ fn ease<const N: usize>(ui: &egui::Ui, id: egui::Id, target: [f32; N]) -> [f32; 
         };
     }
     ctx.data_mut(|d| d.insert_temp(id, tw));
-    if now - tw.start < f64::from(SWITCH_SECS) {
+    if tw.from != tw.to && now - tw.start < f64::from(SWITCH_SECS) {
         ctx.request_repaint();
     }
     at(&tw, now)
@@ -2559,17 +2559,22 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
 
     update::cleanup();
     let (config, config_error) = config::load();
+    let viewport = ViewportBuilder::default()
+        .with_app_id("usage-widget")
+        .with_title("Usage")
+        .with_inner_size([WIDTH, 180.0])
+        .with_decorations(false)
+        .with_transparent(cfg!(target_os = "macos"))
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false);
+    // Accessory apps have no Dock entry. Skip eframe's default 512px app icon.
+    // The menu bar uses its own template image.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     let options = eframe::NativeOptions {
         persist_window: true,
-        viewport: ViewportBuilder::default()
-            .with_app_id("usage-widget")
-            .with_title("Usage")
-            .with_inner_size([WIDTH, 180.0])
-            .with_decorations(false)
-            .with_transparent(cfg!(target_os = "macos"))
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false),
+        viewport,
         // An accessory app: no Dock icon or Cmd+Tab entry; the menu bar icon
         // stands in for them.
         #[cfg(target_os = "macos")]
@@ -2895,6 +2900,36 @@ fn message_box(text: &str, is_err: bool) {
 mod display_tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn bars_only_animate_when_the_reading_changes() {
+        let ctx = widget_ctx();
+        let draw = |time, target| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut position = 0.0;
+            let mut out = ctx.run_ui(input, |root| {
+                position = ease(root, egui::Id::new("bar"), [target])[0];
+            });
+            out.textures_delta.clear();
+            (
+                position,
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            )
+        };
+        // Allow egui's own initial layout passes to settle.
+        draw(0.0, 0.25);
+        draw(0.01, 0.25);
+        assert_ne!(draw(0.02, 0.25).1, Duration::ZERO);
+        assert_eq!(draw(0.1, 0.75), (0.25, Duration::ZERO));
+        let (mid, delay) = draw(0.2, 0.75);
+        assert!(mid > 0.25 && mid < 0.75);
+        assert_eq!(delay, Duration::ZERO);
+        assert_eq!(draw(0.6, 0.75).0, 0.75);
+        assert_ne!(draw(0.7, 0.75).1, Duration::ZERO);
+    }
 
     #[test]
     fn dragging_from_the_margin_defers_content_sizing_until_release() {
