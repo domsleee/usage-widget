@@ -32,7 +32,7 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
     pub fn read<E>(
         file: &str,
         window: Option<i64>,
-        estimate: Option<&mut S>,
+        mut estimate: Option<&mut S>,
         scan: impl Fn(&mut S) -> Vec<E>,
         price: impl Fn(&E) -> Option<(i64, f64)>,
     ) -> (Vec<E>, Option<f64>) {
@@ -44,7 +44,7 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let shared = state.advance(window, estimate.as_deref(), &scan, price);
+        let shared = state.advance(window, estimate.as_deref_mut(), &scan, price);
         if let Ok(bytes) = serde_json::to_vec(&state) {
             let _ = crate::paths::write_atomic(&path, &bytes);
         }
@@ -53,7 +53,10 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
                 *cursor = state.scan;
                 events
             }
-            (Some(cursor), None) => scan(cursor),
+            (Some(cursor), None) => {
+                drop(state.scan);
+                scan(cursor)
+            }
             (None, _) => Vec::new(),
         };
         (events, Some(state.dollars))
@@ -64,7 +67,7 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
     fn advance<E>(
         &mut self,
         window: i64,
-        estimate: Option<&S>,
+        estimate: Option<&mut S>,
         scan: impl FnOnce(&mut S) -> Vec<E>,
         price: impl Fn(&E) -> Option<(i64, f64)>,
     ) -> Option<Vec<E>> {
@@ -79,7 +82,15 @@ impl<S: Default + Serialize + DeserializeOwned + PartialEq> WeekSpend<S> {
                 ..Self::default()
             };
         }
-        let aligned = estimate == Some(&self.scan);
+        let aligned = estimate.is_some_and(|cursor| {
+            if *cursor != self.scan {
+                return false;
+            }
+            // Free the duplicate maps before reading events and writing the cache.
+            // The caller moves the updated scanner back to the estimator.
+            *cursor = S::default();
+            true
+        });
         let events = scan(&mut self.scan);
         self.dollars += events
             .iter()
@@ -98,12 +109,32 @@ mod tests {
     const WEEK: i64 = 1_789_462_965;
 
     #[test]
+    fn releases_duplicate_checkpoint_before_scanning() {
+        #[derive(Default, PartialEq, Serialize, Deserialize)]
+        struct Checkpoint {
+            #[serde(skip)]
+            allocation: std::rc::Rc<()>,
+        }
+        let mut estimate = Checkpoint::default();
+        let allocation = std::rc::Rc::downgrade(&estimate.allocation);
+        WeekSpend::<Checkpoint>::default().advance(
+            WEEK,
+            Some(&mut estimate),
+            |_| {
+                assert!(allocation.upgrade().is_none());
+                Vec::<()>::new()
+            },
+            |_| None,
+        );
+    }
+
+    #[test]
     fn totals_one_window_and_starts_over_in_the_next() {
         let mut spend = WeekSpend::<u32>::default();
         let price = |entry: &(i64, f64)| Some(*entry);
         let batch = spend.advance(
             WEEK,
-            Some(&0),
+            Some(&mut 0),
             |cursor| {
                 *cursor += 1;
                 vec![(WEEK - WEEK_SECS - 1, 50.0), (WEEK - 3600, 1.25)]
@@ -116,14 +147,14 @@ mod tests {
         // The reset time wobbles. Keep the week but do not share mismatched cursors.
         assert!(
             spend
-                .advance(WEEK + 1, Some(&0), |_| vec![(WEEK - 60, 0.5)], price)
+                .advance(WEEK + 1, Some(&mut 0), |_| vec![(WEEK - 60, 0.5)], price)
                 .is_none()
         );
         assert_eq!(spend.dollars, 1.75);
         // A stale reading from last week changes nothing and reads nothing.
         assert!(
             spend
-                .advance(WEEK - WEEK_SECS, Some(&1), |_| unreachable!(), price)
+                .advance(WEEK - WEEK_SECS, Some(&mut 1), |_| unreachable!(), price)
                 .is_none()
         );
         assert_eq!(spend.dollars, 1.75);
@@ -132,7 +163,7 @@ mod tests {
         let next = WEEK + WEEK_SECS;
         let batch = spend.advance(
             next,
-            Some(&1),
+            Some(&mut 1),
             |cursor| {
                 assert_eq!(*cursor, 0, "the reader starts over");
                 vec![(WEEK - 60, 0.5), (WEEK + 60, 2.0)]
