@@ -8,12 +8,12 @@
 //! cloud, other devices) makes it lag, so it's a guess and the widget marks it.
 
 use crate::estimate::Tracker;
+use crate::logs::{Logs, modified_since, read_lines};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// The first scan looks this far back: the current week and the one before.
 const HISTORY: Duration = Duration::from_secs(15 * 86_400);
@@ -55,16 +55,21 @@ pub fn pricing() -> Value {
     })
 }
 
+pub fn logs() -> Logs {
+    Logs::recent(".codex/sessions", HISTORY)
+}
+
 /// The estimated share of the next point already used (0.0 to 0.99), given the
 /// server's whole `pct` for the weekly window that resets at `window`.
 pub fn fraction(
+    logs: &Logs,
     pct: f64,
     window: i64,
     plan: &str,
     observed_at: i64,
 ) -> Result<Option<f64>, String> {
     let mut state = State::load();
-    let mut events = state.scan();
+    let mut events = state.scan(logs);
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by(|a, b| a.ts.cmp(&b.ts));
     let mut batch = Batch {
@@ -93,10 +98,10 @@ pub fn fraction(
 
 /// What this computer's Codex CLI use in the weekly window that resets at
 /// `window` would have cost in dollars, at the rate card's credit price.
-pub fn week_spend(window: i64) -> Option<f64> {
+pub fn week_spend(logs: &Logs, window: i64) -> Option<f64> {
     crate::spend::WeekSpend::update("codex-spend.json", window, |state: &mut State| {
         state
-            .scan()
+            .scan(logs)
             .iter()
             .filter_map(|e| {
                 let ts = crate::timeutil::parse_rfc3339(&e.ts)?;
@@ -202,88 +207,28 @@ impl State {
     /// New `token_count` events from recent session logs. Files are compared by
     /// size against where the last scan stopped, so a failed read is retried and a
     /// file that shrank (rewritten) is read again from the start.
-    fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".codex").join("sessions")) else {
-            return Vec::new();
-        };
-        let horizon = SystemTime::now() - HISTORY;
+    fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for path in logs_under(&root) {
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            if meta.modified().map_or(true, |m| m < horizon) {
-                continue;
-            }
+        for (path, size) in &logs.files {
             let cursor = self
                 .files
                 .entry(path.to_string_lossy().into_owned())
                 .or_default();
-            if meta.len() < cursor.offset {
+            if *size < cursor.offset {
                 *cursor = Cursor::default();
             }
-            if meta.len() > cursor.offset {
+            if *size > cursor.offset {
                 let sessions = &mut self.sessions;
-                cursor.offset = read_lines(&path, cursor.offset, |line| {
+                cursor.offset = read_lines(path, cursor.offset, |line| {
                     parse_line(line, cursor, sessions, &mut events)
                 });
             }
         }
         // Forget logs too old to matter so the state stays small.
-        self.files.retain(|p, _| modified_since(p, horizon));
+        self.files.retain(|p, _| modified_since(p, logs.horizon));
         let live: HashSet<&str> = self.files.values().map(|c| c.session.as_str()).collect();
         self.sessions.retain(|id, _| live.contains(id.as_str()));
         events
-    }
-}
-
-pub(crate) fn modified_since(path: &str, horizon: SystemTime) -> bool {
-    Path::new(path)
-        .metadata()
-        .and_then(|m| m.modified())
-        .is_ok_and(|m| m >= horizon)
-}
-
-/// Every `.jsonl` anywhere under `root`.
-pub(crate) fn logs_under(root: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![root.to_path_buf()];
-    let mut logs = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "jsonl") {
-                logs.push(path);
-            }
-        }
-    }
-    logs
-}
-
-/// Feeds the complete lines after `offset` to `each`, one at a time so a large
-/// log is never held in memory whole, leaving a half-written last line for the
-/// next scan. Returns the offset after the last complete line fed.
-pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -> u64 {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return offset;
-    };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return offset;
-    }
-    let mut reader = std::io::BufReader::new(file);
-    let mut pos = offset;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(_) if line.last() == Some(&b'\n') => {
-                pos += line.len() as u64;
-                each(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
-            }
-            // End of file, a half-written line, or a read error: stop here.
-            _ => return pos,
-        }
     }
 }
 

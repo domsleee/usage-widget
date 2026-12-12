@@ -7,14 +7,14 @@
 //! the widget's own whole-percent readings. Claude used outside Claude Code on
 //! this machine (claude.ai, the desktop app, other devices) isn't seen.
 
-use crate::codex_estimate::{logs_under, modified_since, read_lines};
 use crate::estimate::Tracker;
+use crate::logs::{Logs, modified_since, read_lines};
 use crate::timeutil::parse_rfc3339;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// How far back transcripts are read, and response ids remembered.
 const HISTORY: Duration = Duration::from_secs(8 * 86_400);
@@ -60,16 +60,21 @@ pub fn pricing() -> Value {
     })
 }
 
+pub fn logs() -> Logs {
+    Logs::recent(".claude/projects", HISTORY)
+}
+
 /// For each `(label, whole percent, window reset time)` reading, taken at
 /// `observed_at`, the estimated share of the next point already used.
 pub fn fractions(
+    logs: &Logs,
     readings: &[(&str, f64, i64)],
     observed_at: i64,
     plan: &str,
     source: &str,
 ) -> Result<Vec<Option<f64>>, String> {
     let mut state = State::load();
-    let mut events = state.scan();
+    let mut events = state.scan(logs);
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by_key(|e| e.ts);
     let mut batch = Batch {
@@ -103,9 +108,9 @@ pub fn fractions(
 
 /// What this computer's Claude Code use in the weekly window that resets at
 /// `window` would have cost at API prices, in dollars.
-pub fn week_spend(window: i64) -> Option<f64> {
+pub fn week_spend(logs: &Logs, window: i64) -> Option<f64> {
     crate::spend::WeekSpend::update("claude-spend.json", window, |state: &mut State| {
-        state.scan().iter().map(|e| (e.ts, e.cost)).collect()
+        state.scan(logs).iter().map(|e| (e.ts, e.cost)).collect()
     })
 }
 
@@ -191,37 +196,26 @@ impl State {
     }
 
     /// New responses from transcripts that grew.
-    fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".claude").join("projects")) else {
-            return Vec::new();
-        };
-        let now = SystemTime::now();
-        let horizon = now - HISTORY;
+    fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for path in logs_under(&root) {
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            if meta.modified().map_or(true, |m| m < horizon) {
-                continue;
-            }
+        for (path, size) in &logs.files {
             let offset = self
                 .files
                 .entry(path.to_string_lossy().into_owned())
                 .or_default();
-            if meta.len() < *offset {
+            if *size < *offset {
                 *offset = 0; // rewritten; `seen` stops it being counted twice
             }
-            if meta.len() > *offset {
+            if *size > *offset {
                 let seen = &mut self.seen;
-                *offset = read_lines(&path, *offset, |line| parse_line(line, seen, &mut events));
+                *offset = read_lines(path, *offset, |line| parse_line(line, seen, &mut events));
             }
         }
-        self.files.retain(|p, _| modified_since(p, horizon));
-        let cutoff = now
+        self.files.retain(|p, _| modified_since(p, logs.horizon));
+        let cutoff = logs
+            .horizon
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64)
-            - HISTORY.as_secs() as i64;
+            .map_or(0, |d| d.as_secs() as i64);
         self.seen.retain(|_, ts| *ts >= cutoff);
         events
     }
