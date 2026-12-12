@@ -75,17 +75,22 @@ impl Logs {
     }
 }
 
-/// Feeds the complete lines after `offset` to `each`, one at a time so a large
+/// Feeds matching complete lines after `offset` to `each`, one at a time so a large
 /// log is never held in memory whole, leaving a half-written last line for the
 /// next scan. Returns the offset after the last complete line fed.
-pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -> u64 {
+pub(crate) fn read_lines(
+    path: &Path,
+    offset: u64,
+    matches: impl Fn(&[u8]) -> bool,
+    mut each: impl FnMut(&str),
+) -> u64 {
     let Ok(mut file) = std::fs::File::open(path) else {
         return offset;
     };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
+    if offset != 0 && file.seek(SeekFrom::Start(offset)).is_err() {
         return offset;
     }
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut pos = offset;
     let mut line = Vec::new();
     loop {
@@ -93,7 +98,10 @@ pub(crate) fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&str)) -
         match reader.read_until(b'\n', &mut line) {
             Ok(_) if line.last() == Some(&b'\n') => {
                 pos += line.len() as u64;
-                each(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
+                // Most records are unrelated to usage. Only decode candidates.
+                if matches(&line) {
+                    each(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
+                }
             }
             // End of file, a half-written line, or a read error: stop here.
             _ => return pos,
