@@ -38,7 +38,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use timeutil::{
-    ago, local_datetime, local_when, now_unix, reset_date_time, until_next_minute, window_until,
+    MinuteTick, ago, local_datetime, local_when, now_unix, reset_date_time, window_until,
 };
 
 const WIDTH: f32 = 250.0;
@@ -1300,12 +1300,26 @@ fn header_period(m: &Meter) -> Option<&'static str> {
     }
 }
 
-fn reset_tooltip(m: &Meter) -> Option<String> {
-    let at = m.resets_at?;
-    if header_period(m) == Some("5h") {
-        return Some(format!("Resets in {}", window_until(at)));
-    }
-    Some(format!("Resets on {}", local_datetime(at)?))
+fn repaint_at_tick(ctx: &egui::Context, tick: MinuteTick) {
+    // egui subtracts one predicted frame from the delay. Compensate so we
+    // don't wake just before the tick and repaint repeatedly until it arrives.
+    let frame = ctx.input(|i| Duration::from_secs_f32(i.predicted_dt));
+    ctx.request_repaint_after(tick.delay() + frame);
+}
+
+fn reset_tooltip(response: egui::Response, meter: &Meter) -> egui::Response {
+    let Some(at) = meter.resets_at else {
+        return response;
+    };
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        if header_period(meter) == Some("5h") {
+            repaint_at_tick(ui.ctx(), MinuteTick::Countdown(at));
+            ui.label(format!("Resets in {}", window_until(at)));
+        } else if let Some(date) = local_datetime(at) {
+            ui.label(format!("Resets on {date}"));
+        }
+    })
 }
 
 /// Primary windows share one header, fading towards the window that binds first.
@@ -1322,17 +1336,13 @@ fn windows(ui: &mut egui::Ui, meters: &[&Meter], weights: &[f32], slot: &Slot, p
                         .size(12.0)
                         .color(weighted(LIGHT, weight)),
                 );
-                if let Some(text) = reset_tooltip(m) {
-                    label_response.on_hover_text(text);
-                }
+                reset_tooltip(label_response, m);
             }
             let response = ui.label(
                 percent_text(m, 12.0, precision, slot.estimated(m))
                     .color(weighted(level_color(m.percent()), weight)),
             );
-            if let Some(text) = reset_tooltip(m) {
-                response.clone().on_hover_text(text);
-            }
+            let response = reset_tooltip(response, m);
             if slot.estimated(m) {
                 response.on_hover_text(ESTIMATE_HOVER);
             }
@@ -1368,7 +1378,7 @@ fn ease<const N: usize>(ui: &egui::Ui, id: egui::Id, target: [f32; N]) -> [f32; 
         };
     }
     ctx.data_mut(|d| d.insert_temp(id, tw));
-    if now - tw.start < f64::from(SWITCH_SECS) {
+    if tw.from != tw.to && now - tw.start < f64::from(SWITCH_SECS) {
         ctx.request_repaint();
     }
     at(&tw, now)
@@ -1395,9 +1405,13 @@ impl From<&Config> for TextFormat {
 }
 
 impl TextFormat {
+    fn shows_reset_date(self, meter: &Meter) -> bool {
+        self.weekly_reset_date && header_period(meter) == Some("wk")
+    }
+
     fn reset_label(self, meter: &Meter) -> Option<String> {
         let at = meter.resets_at?;
-        let reset = if self.weekly_reset_date && header_period(meter) == Some("wk") {
+        let reset = if self.shows_reset_date(meter) {
             reset_date_time(at, self.header.clock_24h)
         } else {
             window_until(at)
@@ -1445,9 +1459,12 @@ fn provider_block(
             && let Some(reset) = format.reset_label(meter)
         {
             let countdown = ui.label(RichText::new(reset).size(11.0).color(LIGHT));
-            if let Some(text) = reset_tooltip(meter) {
-                countdown.on_hover_text(text);
+            if let Some(at) = meter.resets_at
+                && !format.shows_reset_date(meter)
+            {
+                repaint_at_tick(ui.ctx(), MinuteTick::Countdown(at));
             }
+            reset_tooltip(countdown, meter);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !personal.is_empty() {
@@ -1991,7 +2008,7 @@ fn compact_row(
         if i > 0 {
             ui.add_space(8.0);
         }
-        let slot = slots.get(p).cloned().unwrap_or_default();
+        let Some(slot) = slots.get(p) else { continue };
         provider_logo(ui, *p, logos);
         ui.label(RichText::new(p.short_name()).size(11.5).color(MUTED));
         let top = bindings
@@ -2025,8 +2042,11 @@ fn compact_row(
             ui.label(RichText::new("!").size(11.5).strong().color(ERR))
                 .on_hover_text(&e.detail);
         }
-        let hover = usage_hover(&slot, precision);
-        resp.on_hover_ui(|ui| hover.show(ui, &plan_summary(*p, &slot)));
+        resp.on_hover_ui(|ui| {
+            let renewal = slot.cycle.as_ref().filter(|c| !c.date_only).map(|c| c.at);
+            repaint_at_tick(ui.ctx(), MinuteTick::Tooltip(renewal));
+            usage_hover(slot, precision).show(ui, &plan_summary(*p, slot));
+        });
     }
 }
 
@@ -2116,7 +2136,15 @@ impl eframe::App for App {
         #[cfg(not(windows))]
         let dragging = false;
         let ctx = root.ctx().clone();
-        ctx.request_repaint_after(until_next_minute().min(Duration::from_secs(30)));
+        // Keep an occasional pass for autosave even without a visible clock.
+        let last_updated = self.last_updated();
+        if !self.minimized
+            && let Some(at) = last_updated
+        {
+            repaint_at_tick(&ctx, MinuteTick::Age(at));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
         if !self.settled && !dragging {
             self.settled = settle_window(frame);
             if !self.settled {
@@ -2145,7 +2173,11 @@ impl eframe::App for App {
             .filter_map(|&p| Some((p, self.binding(p)?)))
             .collect();
         let (empty, empty_compact) = self.empty_text(&found);
-        let full_width = self.card_width(&ctx, &providers);
+        let full_width = if minimized {
+            0.0
+        } else {
+            self.card_width(&ctx, &providers)
+        };
         let mut resized = false;
         let mut renewal = RenewalButton {
             running: self.renewal_lookup.is_some(),
@@ -2235,8 +2267,7 @@ impl eframe::App for App {
                         if refresh_button(ui, "Refresh now", false) {
                             refresh = true;
                         }
-                        let updated = self
-                            .last_updated()
+                        let updated = last_updated
                             .map(|t| format!("updated {}", ago(t)))
                             .unwrap_or_else(|| "fetching…".into());
                         ui.label(RichText::new(updated).size(9.5).color(MUTED));
@@ -2560,17 +2591,22 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
 
     update::cleanup();
     let (config, config_error) = config::load();
+    let viewport = ViewportBuilder::default()
+        .with_app_id("usage-widget")
+        .with_title("Usage")
+        .with_inner_size([WIDTH, 180.0])
+        .with_decorations(false)
+        .with_transparent(cfg!(target_os = "macos"))
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false);
+    // Accessory apps have no Dock entry. Skip eframe's default 512px app icon.
+    // The menu bar uses its own template image.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     let options = eframe::NativeOptions {
         persist_window: true,
-        viewport: ViewportBuilder::default()
-            .with_app_id("usage-widget")
-            .with_title("Usage")
-            .with_inner_size([WIDTH, 180.0])
-            .with_decorations(false)
-            .with_transparent(cfg!(target_os = "macos"))
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false),
+        viewport,
         // An accessory app: no Dock icon or Cmd+Tab entry; the menu bar icon
         // stands in for them.
         #[cfg(target_os = "macos")]
@@ -2896,6 +2932,36 @@ fn message_box(text: &str, is_err: bool) {
 mod display_tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn bars_only_animate_when_the_reading_changes() {
+        let ctx = widget_ctx();
+        let draw = |time, target| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut position = 0.0;
+            let mut out = ctx.run_ui(input, |root| {
+                position = ease(root, egui::Id::new("bar"), [target])[0];
+            });
+            out.textures_delta.clear();
+            (
+                position,
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            )
+        };
+        // Allow egui's own initial layout passes to settle.
+        draw(0.0, 0.25);
+        draw(0.01, 0.25);
+        assert_ne!(draw(0.02, 0.25).1, Duration::ZERO);
+        assert_eq!(draw(0.1, 0.75), (0.25, Duration::ZERO));
+        let (mid, delay) = draw(0.2, 0.75);
+        assert!(mid > 0.25 && mid < 0.75);
+        assert_eq!(delay, Duration::ZERO);
+        assert_eq!(draw(0.6, 0.75).0, 0.75);
+        assert_ne!(draw(0.7, 0.75).1, Duration::ZERO);
+    }
 
     #[test]
     fn dragging_from_the_margin_defers_content_sizing_until_release() {
