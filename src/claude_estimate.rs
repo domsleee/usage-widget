@@ -185,10 +185,16 @@ struct Responses {
 impl Responses {
     fn record(&mut self, id: &str, ts: i64) -> bool {
         if let Ok(index) = self.saved.binary_search_by(|(key, _)| key.as_str().cmp(id)) {
-            self.saved[index].1 = ts;
+            // Rollover can replay the same files in a different order.
+            self.saved[index].1 = self.saved[index].1.max(ts);
             return false;
         }
-        self.added.insert(id.to_owned(), ts).is_none()
+        if let Some(previous) = self.added.get_mut(id) {
+            *previous = (*previous).max(ts);
+            return false;
+        }
+        self.added.insert(id.to_owned(), ts);
+        true
     }
 
     fn finish(&mut self, cutoff: i64) {
@@ -348,6 +354,19 @@ fn parse_line(line: &str, seen: &mut Responses, events: &mut Vec<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_order_does_not_shorten_duplicate_retention() {
+        let mut seen: Responses = serde_json::from_str(r#"{"saved":30}"#).unwrap();
+        assert!(!seen.record("saved", 10));
+        assert!(seen.record("new", 30));
+        assert!(!seen.record("new", 10));
+        seen.finish(20);
+        assert_eq!(
+            serde_json::to_value(seen).unwrap(),
+            serde_json::json!({"saved":30, "new":30})
+        );
+    }
 
     #[test]
     fn cached_response_ids_compare_by_content_and_reject_bad_timestamps() {

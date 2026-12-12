@@ -8,8 +8,9 @@
 
 By default this runs the windowless usage command, which updates spend only.
 Add --cached-responses 100000 to exercise populated caches. To measure the GUI
-and both scanners, explicitly pass --show-window --save-mib 5. That opens a
-separate widget for each run. Use --seconds 75 to include clock changes.
+and both scanners, pass --show-window. This opens one widget per run.
+Use --seconds 75 to include clock changes. Only set --save-mib when
+testing a specific memory target.
 The log tests exercise both scanners without opening a window.
 
     cargo test --release --locked profile_logs -- --ignored --nocapture --test-threads=1

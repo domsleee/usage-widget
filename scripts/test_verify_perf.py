@@ -52,13 +52,26 @@ class BudgetTests(unittest.TestCase):
             output = Path(temp) / "report.json"
             output.write_text('{"status": "passed"}', encoding="utf-8")
             args = ["verify_perf.py", "--output", str(output)]
+            summary = Path(temp) / "summary.md"
             with (patch.object(perf.sys, "argv", args),
+                  patch.dict(perf.os.environ, GITHUB_STEP_SUMMARY=str(summary)),
                   patch.object(perf, "verify", side_effect=RuntimeError("missing data")),
                   patch("sys.stderr", io.StringIO()), patch("sys.stdout", io.StringIO())):
                 self.assertEqual(perf.main(), 2)
             report = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "error")
             self.assertIn("missing data", report["error"])
+            self.assertIn("failed", summary.read_text(encoding="utf-8"))
+
+    def test_unknown_legacy_home_lookup_stops_before_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tree = Path(temp)
+            src = tree / "src"
+            src.mkdir()
+            for name in ("main.rs", "paths.rs", "logs.rs"):
+                (src / name).write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Cannot isolate"):
+                perf.adapt_legacy(tree)
 
     def test_replay_failure_reaches_process_status_and_report(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -73,12 +86,13 @@ class BudgetTests(unittest.TestCase):
             with (patch.object(perf.sys, "argv", args),
                   patch.dict(perf.os.environ, GITHUB_STEP_SUMMARY=str(summary)),
                   patch.object(perf, "revision", side_effect=lambda ref: ref),
-                  patch.object(perf, "build", side_effect=lambda ref, path: ref),
+                  patch.object(perf, "build", side_effect=lambda ref, path: (ref, ref == "old")),
                   patch.object(perf, "sample", side_effect=replay) as sample,
                   patch("sys.stdout", io.StringIO())):
                 self.assertEqual(perf.main(), 1)
             report = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "regressed")
+            self.assertTrue(report["legacy_adapted"])
             self.assertIn("**FAIL**", summary.read_text(encoding="utf-8"))
             self.assertTrue(report["cases"]["duplicates"]["metrics"]["peak_mib"]["regressed"])
             self.assertEqual([c.args[0] for c in sample.call_args_list],

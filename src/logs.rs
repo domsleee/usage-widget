@@ -134,16 +134,17 @@ mod tests {
         assert_eq!(cursors, HashMap::from([(found, 6), (missed, 4)]));
     }
 
+    #[cfg(windows)]
     #[test]
     fn transcript_keys_match_existing_cursors() {
         let home = Path::new(r"C:\Users\dom");
         for (dir, legacy) in [
-            (CLAUDE_DIR, home.join(".claude").join("projects")),
-            (CODEX_DIR, home.join(".codex").join("sessions")),
+            (CLAUDE_DIR, r"C:\Users\dom\.claude\projects\session.jsonl"),
+            (CODEX_DIR, r"C:\Users\dom\.codex\sessions\session.jsonl"),
         ] {
-            // The persisted keys are strings. Path equality ignores separator differences.
+            // Persisted keys are strings. Path equality ignores separator differences.
             let key = log_root(home, dir).join("session.jsonl");
-            assert_eq!(key.as_os_str(), legacy.join("session.jsonl").as_os_str());
+            assert_eq!(key.to_str(), Some(legacy));
         }
     }
 }
