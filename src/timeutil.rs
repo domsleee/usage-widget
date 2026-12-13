@@ -1,7 +1,7 @@
 //! Small time helpers.
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -143,19 +143,87 @@ fn window_countdown(secs: i64) -> String {
     }
 }
 
-/// Time to the next whole minute, so a countdown ticks over on time.
-pub fn until_next_minute() -> std::time::Duration {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() % 60_000)
-        .unwrap_or(0);
-    std::time::Duration::from_millis(60_000 - millis as u64)
+/// The visible "updated" age and time left both display whole minutes.
+/// A refresh or reset can occur at any second of the minute.
+pub enum MinuteTick {
+    Age(i64),
+    Countdown(i64),
+    /// Relative calendar dates, and an optional timed renewal shown with `short`.
+    Tooltip(Option<i64>),
+}
+
+impl MinuteTick {
+    pub fn delay(&self) -> Duration {
+        self.delay_at(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn delay_at(&self, now: Duration) -> Duration {
+        let now_secs = now.as_secs() as i64;
+        let seconds = match *self {
+            Self::Age(updated) => 60 - (now_secs - updated).rem_euclid(60),
+            // A floor-rounded countdown drops from 01:00 to 00:59 at 3599s.
+            Self::Countdown(reset) if reset >= now_secs + 60 => (reset - now_secs) % 60 + 1,
+            Self::Countdown(_) => return Duration::from_secs(60),
+            Self::Tooltip(renewal) => {
+                // A wall-clock minute catches midnight even on a stationary hover.
+                let minute = 60 - now_secs.rem_euclid(60);
+                let remaining = renewal.unwrap_or_default() - now_secs;
+                let change = match remaining {
+                    86_400.. => remaining % 86_400 + 1,
+                    3600.. => remaining % 3600 + 1,
+                    120.. => remaining % 60 + 1,
+                    1.. => remaining, // "1m" persists until the renewal itself
+                    _ => minute,
+                };
+                minute.min(change)
+            }
+        };
+        Duration::from_secs(seconds as u64) - Duration::from_nanos(now.subsec_nanos().into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    #[test]
+    fn clock_ticks_at_the_next_visible_change() {
+        let now = Duration::from_millis(83_250);
+        let millis = |tick: MinuteTick| tick.delay_at(now).as_millis();
+        assert_eq!(millis(MinuteTick::Age(83)), 59_750);
+        assert_eq!(millis(MinuteTick::Age(24)), 750);
+        assert_eq!(millis(MinuteTick::Countdown(143)), 750);
+        assert_eq!(millis(MinuteTick::Countdown(202)), 59_750);
+        assert_eq!(millis(MinuteTick::Countdown(142)), 60_000);
+    }
+
+    #[test]
+    fn tooltip_tracks_midnight_and_short_renewals() {
+        let midnight = Duration::from_millis(86_399_250);
+        assert_eq!(
+            MinuteTick::Tooltip(None).delay_at(midnight).as_millis(),
+            750
+        );
+        let now = Duration::from_millis(83_250);
+        let delay = |left| {
+            MinuteTick::Tooltip(Some(83 + left))
+                .delay_at(now)
+                .as_millis()
+        };
+        for left in [86_400, 3600, 120, 1] {
+            assert_ne!(short(left), short(left - 1));
+            assert_eq!(delay(left), 750);
+        }
+        assert_eq!(delay(122), 2750);
+        assert_eq!(delay(5), 4750);
+        assert_eq!(delay(60), 36_750);
+        assert_eq!(delay(0), 36_750);
+    }
 
     #[test]
     fn dates() {

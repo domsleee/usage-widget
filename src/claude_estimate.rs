@@ -7,14 +7,16 @@
 //! the widget's own whole-percent readings. Claude used outside Claude Code on
 //! this machine (claude.ai, the desktop app, other devices) isn't seen.
 
-use crate::codex_estimate::{logs_under, modified_since, read_lines};
 use crate::estimate::Tracker;
+use crate::logs::{CLAUDE_DIR, Logs, read_lines};
+use crate::spend::{LocalUsage, WeekSpend};
 use crate::timeutil::parse_rfc3339;
+use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// How far back transcripts are read, and response ids remembered.
 const HISTORY: Duration = Duration::from_secs(8 * 86_400);
@@ -60,25 +62,42 @@ pub fn pricing() -> Value {
     })
 }
 
-/// For each `(label, whole percent, window reset time)` reading, taken at
-/// `observed_at`, the estimated share of the next point already used.
-pub fn fractions(
-    readings: &[(&str, f64, i64)],
+/// Estimate each whole percentage and price the same local usage for the week.
+pub fn usage(
+    readings: &[(String, f64, i64)],
+    estimate: bool,
     observed_at: i64,
     plan: &str,
     source: &str,
-) -> Result<Vec<Option<f64>>, String> {
-    let mut state = State::load();
-    let mut events = state.scan();
+) -> LocalUsage<Vec<Option<f64>>> {
+    let window = readings
+        .iter()
+        .find(|(label, _, _)| label == "week")
+        .map(|r| r.2);
+    let logs = std::cell::LazyCell::new(|| Logs::recent(CLAUDE_DIR, HISTORY));
+    let mut state = estimate.then(State::load).unwrap_or_default();
+    // Calibration belongs to the estimator alone. Leave only the scanner
+    // position (including deduplication) for comparison with the spend cache.
+    let before = std::mem::take(&mut state.windows);
+    let (mut events, api_spend) = WeekSpend::read(
+        "claude-spend.json",
+        window,
+        estimate.then_some(&mut state),
+        |s| s.scan(&logs),
+        |e| Some((e.ts, e.cost)),
+    );
+    if !estimate {
+        return LocalUsage {
+            estimate: Vec::new(),
+            api_spend,
+        };
+    }
     let received_at = chrono::Utc::now().to_rfc3339();
     events.sort_by_key(|e| e.ts);
     let mut batch = Batch {
-        before: state.windows.clone(),
+        before,
         events,
-        readings: readings
-            .iter()
-            .map(|&(label, pct, window)| (label.to_string(), pct, window))
-            .collect(),
+        readings: readings.to_vec(),
         source_at: observed_at,
         source: source.to_string(),
         plan: plan.to_string(),
@@ -98,15 +117,10 @@ pub fn fractions(
         let _ = crate::estimate_history::append("claude", &received_at, &batch);
     }
     state.save();
-    Ok(result)
-}
-
-/// What this computer's Claude Code use in the weekly window that resets at
-/// `window` would have cost at API prices, in dollars.
-pub fn week_spend(window: i64) -> Option<f64> {
-    crate::spend::WeekSpend::update("claude-spend.json", window, |state: &mut State| {
-        state.scan().iter().map(|e| (e.ts, e.cost)).collect()
-    })
+    LocalUsage {
+        estimate: result,
+        api_spend,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,14 +173,84 @@ struct Event {
     cost: f64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// The saved IDs stay sorted for lookup without a second hash table. New
+/// responses accumulate separately so inserting a batch doesn't shift the list
+/// once per ID. The on-disk representation is still a single JSON object.
+#[derive(Default, PartialEq)]
+struct Responses {
+    saved: Vec<(String, i64)>,
+    added: HashMap<String, i64>,
+}
+
+impl Responses {
+    fn record(&mut self, id: &str, ts: i64) -> bool {
+        if let Ok(index) = self.saved.binary_search_by(|(key, _)| key.as_str().cmp(id)) {
+            self.saved[index].1 = ts;
+            return false;
+        }
+        self.added.insert(id.to_owned(), ts).is_none()
+    }
+
+    fn finish(&mut self, cutoff: i64) {
+        self.saved.retain(|(_, ts)| *ts >= cutoff);
+        if !self.added.is_empty() {
+            self.saved.extend(
+                std::mem::take(&mut self.added)
+                    .into_iter()
+                    .filter(|(_, ts)| *ts >= cutoff),
+            );
+            self.saved.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+}
+
+impl Serialize for Responses {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.saved
+                .iter()
+                .map(|(id, ts)| (id, ts))
+                .chain(&self.added),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Responses {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Ids;
+        impl<'de> serde::de::Visitor<'de> for Ids {
+            type Value = Responses;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map from response IDs to timestamps")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Responses, M::Error> {
+                let mut entries: Vec<(String, i64)> = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    entries.push(pair);
+                }
+                // Older releases wrote IDs in arbitrary order.
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Responses {
+                    saved: entries,
+                    ..Responses::default()
+                })
+            }
+        }
+        d.deserialize_map(Ids)
+    }
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     /// Where the last scan stopped in each transcript.
     files: HashMap<String, u64>,
     /// Response ids already counted, with their time, since each streamed content
     /// block is logged with the same usage.
-    seen: HashMap<String, i64>,
+    seen: Responses,
     /// One tracker per window label ("5h", "week").
     windows: HashMap<String, Tracker>,
 }
@@ -185,52 +269,35 @@ impl State {
 
     fn save(&self) {
         let Some(path) = Self::path() else { return };
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = crate::paths::write_atomic(&path, &bytes);
-        }
+        let _ = crate::paths::write_json_atomic(&path, self);
     }
 
     /// New responses from transcripts that grew.
-    fn scan(&mut self) -> Vec<Event> {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".claude").join("projects")) else {
-            return Vec::new();
-        };
-        let now = SystemTime::now();
-        let horizon = now - HISTORY;
+    fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
-        for path in logs_under(&root) {
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            if meta.modified().map_or(true, |m| m < horizon) {
-                continue;
-            }
-            let offset = self
-                .files
-                .entry(path.to_string_lossy().into_owned())
-                .or_default();
-            if meta.len() < *offset {
+        let usage = Finder::new(br#""usage""#);
+        let assistant = Finder::new(br#""assistant""#);
+        let matches = |line: &[u8]| usage.find(line).is_some() && assistant.find(line).is_some();
+        logs.scan(&mut self.files, |path, size, offset| {
+            if size < *offset {
                 *offset = 0; // rewritten; `seen` stops it being counted twice
             }
-            if meta.len() > *offset {
-                let seen = &mut self.seen;
-                *offset = read_lines(&path, *offset, |line| parse_line(line, seen, &mut events));
+            if size > *offset {
+                *offset = read_lines(path, *offset, matches, |line| {
+                    parse_line(line, &mut self.seen, &mut events)
+                });
             }
-        }
-        self.files.retain(|p, _| modified_since(p, horizon));
-        let cutoff = now
+        });
+        let cutoff = logs
+            .horizon
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64)
-            - HISTORY.as_secs() as i64;
-        self.seen.retain(|_, ts| *ts >= cutoff);
+            .map_or(0, |d| d.as_secs() as i64);
+        self.seen.finish(cutoff);
         events
     }
 }
 
-fn parse_line(line: &str, seen: &mut HashMap<String, i64>, events: &mut Vec<Event>) {
-    if !line.contains("\"usage\"") || !line.contains("\"assistant\"") {
-        return;
-    }
+fn parse_line(line: &str, seen: &mut Responses, events: &mut Vec<Event>) {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };
@@ -245,7 +312,7 @@ fn parse_line(line: &str, seen: &mut HashMap<String, i64>, events: &mut Vec<Even
     ) else {
         return;
     };
-    if seen.insert(id.to_string(), ts).is_some() {
+    if !seen.record(id, ts) {
         return;
     }
     // Anthropic's `input_tokens` excludes the cached ones.
@@ -283,13 +350,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_response_ids_compare_by_content_and_reject_bad_timestamps() {
+        let state = |json| serde_json::from_str::<State>(json);
+        let a = state(r#"{"seen":{"a":5,"b":7}}"#).unwrap();
+        let b = state(r#"{"seen":{"b":7, "a":5}}"#).unwrap();
+        assert!(a == b);
+        assert!(a != state(r#"{"seen":{"a":5,"b":8}}"#).unwrap());
+        assert!(state(r#"{"seen":{"a":"broken"}}"#).is_err());
+        assert!(state(r#"{"seen":[]}"#).is_err());
+    }
+
+    #[test]
+    fn replay_of_saved_responses_never_builds_duplicate_events() {
+        let mut seen: Responses = serde_json::from_str(r#"{"known":1}"#).unwrap();
+        let mut events = Vec::new();
+        let line = r#"{"type":"assistant","timestamp":"2026-09-11T08:50:19Z","message":{"id":"known","usage":{"input_tokens":1000000}}}"#;
+        parse_line(line, &mut seen, &mut events);
+        assert_eq!(events.capacity(), 0);
+        assert!(seen.added.is_empty());
+        assert_eq!(seen.saved[0].1, 1_789_116_619);
+    }
+
+    #[test]
     fn prices_each_response_once() {
         let line = |id: &str, model: &str| {
             format!(
                 r#"{{"type":"assistant","timestamp":"2026-09-11T08:50:19Z","message":{{"id":"{id}","model":"{model}","usage":{{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":1000000,"output_tokens":1000000}}}}}}"#
             )
         };
-        let (mut seen, mut events) = (HashMap::new(), Vec::new());
+        let (mut seen, mut events) = (Responses::default(), Vec::new());
         parse_line(&line("a", "claude-opus-5"), &mut seen, &mut events);
         parse_line(&line("a", "claude-opus-5"), &mut seen, &mut events); // same response, next block
         parse_line(&line("b", "claude-haiku-4-5"), &mut seen, &mut events);

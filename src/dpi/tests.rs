@@ -4,7 +4,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::window::{Window, WindowId};
@@ -49,6 +49,11 @@ impl ApplicationHandler for DragTest {
         unsafe { assert_ne!(SetWindowSubclass(hwnd, Some(observe), 0, 0), 0) };
         install(handle);
 
+        let moved = WindowEvent::Moved((240, 0).into());
+        let motion = DeviceEvent::MouseMotion { delta: (2.0, 0.0) };
+        assert!(!skip_window_event(window.id(), &moved));
+        assert!(!skip_device_event(&motion));
+
         window.drag_window().unwrap();
         let mut msg = MSG::default();
         unsafe {
@@ -70,6 +75,20 @@ impl ApplicationHandler for DragTest {
             SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
         }
         assert!(moving(handle));
+        assert!(skip_window_event(window.id(), &moved));
+        assert!(!skip_window_event(WindowId::dummy(), &moved));
+        assert!(skip_device_event(&motion));
+        assert!(!skip_device_event(&DeviceEvent::Button {
+            button: 0,
+            state: ElementState::Released,
+        }));
+        for event in [
+            WindowEvent::RedrawRequested,
+            WindowEvent::Resized((300, 150).into()),
+            WindowEvent::Focused(false),
+        ] {
+            assert!(!skip_window_event(window.id(), &event));
+        }
 
         for monitor in event_loop
             .available_monitors()
@@ -123,6 +142,8 @@ impl ApplicationHandler for DragTest {
         }
         unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0) };
         assert!(!moving(handle));
+        assert!(!skip_window_event(window.id(), &moved));
+        assert!(!skip_device_event(&motion));
         event_loop.exit();
     }
 

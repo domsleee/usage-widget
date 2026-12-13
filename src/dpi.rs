@@ -15,6 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
     WM_WINDOWPOSCHANGING,
 };
+use winit::event::{DeviceEvent, WindowEvent};
+use winit::window::WindowId;
 
 thread_local! {
     static MOVING: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -29,6 +31,17 @@ pub(super) fn install(hwnd: isize) {
 
 pub(super) fn moving(hwnd: isize) -> bool {
     MOVING.get() == hwnd as HWND
+}
+
+// winit uses the HWND as its Windows WindowId. Keep cursor, resize, DPI and
+// redraw events flowing while Windows moves the existing surface.
+pub(super) fn skip_window_event(id: WindowId, event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::Moved(_)) && moving(u64::from(id) as isize)
+}
+
+// Raw motion has no window ID and independently requests a frame in eframe.
+pub(super) fn skip_device_event(event: &DeviceEvent) -> bool {
+    matches!(event, DeviceEvent::MouseMotion { .. }) && !MOVING.get().is_null()
 }
 
 unsafe extern "system" fn watch(

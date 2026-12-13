@@ -10,6 +10,7 @@ eframe = { version = "0.36", default-features = false, features = ["default_font
 ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+memchr = "2"
 base64 = "0.22"
 raw-window-handle = "0.6"
 sha2 = "0.11.0"
@@ -17,15 +18,22 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 toml = "1.1.6"
 serde_ignored = "0.1"
 
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [profile.release]
 lto = "thin"
 strip = true
 
 [target.'cfg(windows)'.dependencies]
+winit = { version = "0.30", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-winit = { version = "0.30", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
