@@ -10,6 +10,7 @@
 use crate::estimate::Tracker;
 use crate::logs::{CLAUDE_DIR, Logs, read_lines};
 use crate::timeutil::parse_rfc3339;
+use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -198,13 +199,18 @@ impl State {
     /// New responses from transcripts that grew.
     fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
+        let usage = Finder::new(br#""usage""#);
+        let assistant = Finder::new(br#""assistant""#);
+        let matches = |line: &[u8]| usage.find(line).is_some() && assistant.find(line).is_some();
         logs.scan(&mut self.files, |path, size, offset| {
             if size < *offset {
                 *offset = 0; // rewritten; `seen` stops it being counted twice
             }
             if size > *offset {
                 let seen = &mut self.seen;
-                *offset = read_lines(path, *offset, |line| parse_line(line, seen, &mut events));
+                *offset = read_lines(path, *offset, matches, |line| {
+                    parse_line(line, seen, &mut events)
+                });
             }
         });
         let cutoff = logs
@@ -217,9 +223,6 @@ impl State {
 }
 
 fn parse_line(line: &str, seen: &mut HashMap<String, i64>, events: &mut Vec<Event>) {
-    if !line.contains("\"usage\"") || !line.contains("\"assistant\"") {
-        return;
-    }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };

@@ -10,6 +10,7 @@ eframe = { version = "0.36", default-features = false, features = ["default_font
 ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+memchr = "2"
 base64 = "0.22"
 raw-window-handle = "0.6"
 sha2 = "0.11.0"

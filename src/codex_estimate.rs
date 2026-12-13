@@ -9,6 +9,7 @@
 
 use crate::estimate::Tracker;
 use crate::logs::{CODEX_DIR, Logs, read_lines};
+use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -209,13 +210,15 @@ impl State {
     /// file that shrank (rewritten) is read again from the start.
     fn scan(&mut self, logs: &Logs) -> Vec<Event> {
         let mut events = Vec::new();
+        let kinds = ["\"session_meta\"", "\"turn_context\"", "\"token_count\""].map(Finder::new);
+        let matches = |line: &[u8]| kinds.iter().any(|k| k.find(line).is_some());
         logs.scan(&mut self.files, |path, size, cursor| {
             if size < cursor.offset {
                 *cursor = Cursor::default();
             }
             if size > cursor.offset {
                 let sessions = &mut self.sessions;
-                cursor.offset = read_lines(path, cursor.offset, |line| {
+                cursor.offset = read_lines(path, cursor.offset, matches, |line| {
                     parse_line(line, cursor, sessions, &mut events)
                 });
             }
@@ -239,10 +242,6 @@ fn parse_line(
     sessions: &mut HashMap<String, [u64; 3]>,
     events: &mut Vec<Event>,
 ) {
-    let kinds = ["\"session_meta\"", "\"turn_context\"", "\"token_count\""];
-    if !kinds.iter().any(|k| line.contains(k)) {
-        return;
-    }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };
