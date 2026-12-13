@@ -191,9 +191,7 @@ impl State {
 
     fn save(&self) {
         let Some(path) = Self::path() else { return };
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = crate::paths::write_atomic(&path, &bytes);
-        }
+        let _ = crate::paths::write_json_atomic(&path, self);
     }
 
     /// New responses from transcripts that grew.

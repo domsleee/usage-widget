@@ -33,9 +33,7 @@ impl<S: Default + Serialize + DeserializeOwned> WeekSpend<S> {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let dollars = state.add(window, scan);
-        if let Ok(bytes) = serde_json::to_vec(&state) {
-            let _ = crate::paths::write_atomic(&path, &bytes);
-        }
+        let _ = crate::paths::write_json_atomic(&path, &state);
         Some(dollars)
     }
 

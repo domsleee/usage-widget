@@ -31,6 +31,19 @@ fn independent_caches() {
 }
 
 #[test]
+fn invalid_cache_write_preserves_the_last_checkpoint() {
+    isolated(|home| {
+        let cache = home.join("checkpoint.json");
+        fs::write(&cache, b"{}").unwrap();
+        // JSON object keys cannot be tuples.
+        let invalid = std::collections::HashMap::from([((1, 2), 3)]);
+        assert!(paths::write_json_atomic(&cache, &invalid).is_err());
+        assert_eq!(fs::read(&cache).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(home).unwrap().count(), 1); // only the original file
+    });
+}
+
+#[test]
 fn filtered_transcripts_keep_context_and_advance_by_bytes() {
     isolated(|home| {
         let logs = Logs::new(home);
