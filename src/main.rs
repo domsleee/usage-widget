@@ -19,6 +19,8 @@ mod logs;
 mod mac_drag;
 #[cfg(target_os = "macos")]
 mod menubar;
+#[cfg(any(windows, target_os = "macos"))]
+mod native_drag;
 mod paths;
 mod providers;
 mod renewal_lookup;
@@ -2635,10 +2637,10 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
         viewport,
         ..Default::default()
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     use eframe::run_native;
-    #[cfg(target_os = "macos")]
-    use mac_drag::run_native;
+    #[cfg(any(windows, target_os = "macos"))]
+    use native_drag::run_native;
     run_native(
         "usage-widget",
         options,

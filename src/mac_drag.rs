@@ -1,17 +1,11 @@
-//! WindowServer moves the existing surface. Forwarding every position and raw
-//! mouse delta to egui-winit also schedules a full layout and OpenGL swap.
+//! AppKit drag handoff and recovery when it consumes the mouse release.
 
 use eframe::egui::{self, Event, PointerButton};
-use eframe::{EframeWinitApplication, UserEvent};
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventType};
 use objc2_foundation::MainThreadMarker;
 use std::cell::Cell;
-use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::window::WindowId;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -125,118 +119,40 @@ pub(super) fn skip_motion(event: &WindowEvent, pressed: impl FnOnce() -> bool) -
     false
 }
 
-pub(super) fn run_native(
-    name: &str,
-    options: eframe::NativeOptions,
-    creator: eframe::AppCreator<'_>,
-) -> eframe::Result {
-    // The menu bar icon stands in for the Dock and Cmd+Tab entries.
-    let mut event_loop = EventLoop::with_user_event()
-        .with_activation_policy(ActivationPolicy::Accessory)
-        .build()?;
-    // create_native keeps renderer errors private. Still return a failure if
-    // initialization exits before eframe hands us the window.
-    let mut created = false;
-    let app = eframe::create_native(
-        name,
-        options,
-        Box::new(|cc| {
-            let app = creator(cc)?;
-            created = true;
-            Ok(app)
-        }),
-        &event_loop,
-    );
-    let mut widget = Widget {
-        app,
-        redraw_failed: false,
-    };
-    event_loop.run_app_on_demand(&mut widget)?;
-    if widget.redraw_failed {
-        return Err(eframe::Error::OpenGL(
-            String::from("eframe exited unexpectedly during redraw").into(),
-        ));
+pub(super) fn skip_window_event(_: WindowId, event: &WindowEvent) -> bool {
+    if skip_motion(event, left_down) {
+        return true;
     }
-    drop(widget);
-    if !created {
-        return Err(eframe::Error::AppCreation(
-            "could not open the widget".into(),
-        ));
+    if let WindowEvent::MouseInput {
+        button: MouseButton::Left,
+        state: ElementState::Pressed,
+        ..
+    } = event
+        && let Some(mtm) = MainThreadMarker::new()
+    {
+        let down = NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .filter(|e| e.r#type() == NSEventType::LeftMouseDown);
+        MOUSE_DOWN.set(down);
     }
-    Ok(())
+    false
 }
 
-struct Widget<'a> {
-    app: EframeWinitApplication<'a>,
-    redraw_failed: bool,
-}
-
-impl ApplicationHandler<UserEvent> for Widget<'_> {
-    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if skip_motion(&event, left_down) {
-            return;
-        }
-        if let WindowEvent::MouseInput {
-            button: MouseButton::Left,
-            state: ElementState::Pressed,
-            ..
-        } = event
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            let down = NSApplication::sharedApplication(mtm)
-                .currentEvent()
-                .filter(|e| e.r#type() == NSEventType::LeftMouseDown);
-            MOUSE_DOWN.set(down);
-        }
-        // eframe 0.36 handles normal closes by dropping the window. During
-        // redraw only a paint error asks winit to exit immediately.
-        let drawing = matches!(event, WindowEvent::RedrawRequested) && !el.exiting();
-        self.app.window_event(el, id, event);
-        self.redraw_failed |= drawing && el.exiting();
+pub(super) fn skip_device_event(event: &DeviceEvent) -> bool {
+    match event {
+        // winit sends this before the next click's CursorMoved and MouseInput.
+        // Keep the new click's position even if the prior mouse-up was lost.
+        DeviceEvent::Button { button: 0, .. } => released(),
+        DeviceEvent::MouseMotion { .. } => return still_moving(left_down),
+        _ => {}
     }
-
-    fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
-        match event {
-            // winit sends this before the next click's CursorMoved and MouseInput.
-            // Keep the new click's position even if the prior mouse-up was lost.
-            DeviceEvent::Button { button: 0, .. } => released(),
-            DeviceEvent::MouseMotion { .. } if still_moving(left_down) => return,
-            _ => {}
-        }
-        self.app.device_event(el, id, event);
-    }
-
-    fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
-        self.app.new_events(el, cause);
-    }
-
-    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
-        self.app.user_event(el, event);
-    }
-
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        self.app.resumed(el);
-    }
-
-    fn suspended(&mut self, el: &ActiveEventLoop) {
-        self.app.suspended(el);
-    }
-
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.app.about_to_wait(el);
-    }
-
-    fn exiting(&mut self, el: &ActiveEventLoop) {
-        self.app.exiting(el);
-    }
-
-    fn memory_warning(&mut self, el: &ActiveEventLoop) {
-        self.app.memory_warning(el);
-    }
+    false
 }
 
 #[test]
 fn only_native_drags_suppress_motion_and_always_resume_hover() {
+    use winit::event::DeviceId;
+
     let ctx = egui::Context::default();
     let cursor = WindowEvent::CursorMoved {
         device_id: DeviceId::dummy(),
