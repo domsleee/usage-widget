@@ -34,7 +34,6 @@ use eframe::egui::{
     Shape, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
 use providers::{Cycle, FetchError, Meter, Problem, Provider, Unit, Usage, money, spend_meter};
-use raw_window_handle::HasWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -756,7 +755,7 @@ fn spawn_auto_update(ctx: egui::Context, restart: Arc<AtomicBool>) {
 }
 
 #[cfg(windows)]
-fn hwnd(window: &impl HasWindowHandle) -> Option<isize> {
+fn hwnd(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
     use raw_window_handle::RawWindowHandle;
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
@@ -784,7 +783,7 @@ const SWP_NOACTIVATE: u32 = 0x10;
 /// frameless window looks like a floating card, and apply the opacity.
 /// Also puts the window back on top if something has dropped its topmost style.
 #[cfg(windows)]
-fn apply_window_style(frame: &impl HasWindowHandle, opacity: u32) {
+fn apply_window_style(frame: &eframe::Frame, opacity: u32) {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
@@ -852,10 +851,10 @@ fn apply_window_style(frame: &impl HasWindowHandle, opacity: u32) {
 /// macOS: whole-window opacity through the NSWindow's alpha, matching the layered
 /// window on Windows.
 #[cfg(target_os = "macos")]
-fn apply_window_style(frame: &impl HasWindowHandle, opacity: u32) {
+fn apply_window_style(frame: &eframe::Frame, opacity: u32) {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
-    use raw_window_handle::RawWindowHandle;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = frame.window_handle() else {
         return;
@@ -876,7 +875,7 @@ fn apply_window_style(frame: &impl HasWindowHandle, opacity: u32) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn apply_window_style(_frame: &impl HasWindowHandle, _opacity: u32) {}
+fn apply_window_style(_frame: &eframe::Frame, _opacity: u32) {}
 
 /// Runs when the window is first visible and after each self-resize. Pulls it
 /// fully onto the nearest monitor's work area, since the saved position can point
@@ -885,7 +884,7 @@ fn apply_window_style(_frame: &impl HasWindowHandle, _opacity: u32) {}
 /// does not take effect until the window is first activated. Returns false until
 /// the window is visible.
 #[cfg(windows)]
-fn settle_window(frame: &impl HasWindowHandle) -> bool {
+fn settle_window(frame: &eframe::Frame) -> bool {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 
@@ -1040,7 +1039,7 @@ fn watch_taskbar(hwnd: isize) {
 }
 
 #[cfg(not(windows))]
-fn settle_window(_frame: &impl HasWindowHandle) -> bool {
+fn settle_window(_frame: &eframe::Frame) -> bool {
     true
 }
 
@@ -1823,7 +1822,7 @@ mod win_menu {
 /// it is dismissed. Unlike an egui menu it is not clipped to the window.
 #[cfg(windows)]
 fn native_menu(
-    frame: &impl HasWindowHandle,
+    frame: &eframe::Frame,
     available: &[Provider],
     shown: &[Provider],
     zoom: f32,
@@ -1911,8 +1910,8 @@ fn egui_menu(
 /// The right-click menu as a native popup from the menu bar's menu library. The
 /// choice arrives later through `MenuBar::take_actions`.
 #[cfg(target_os = "macos")]
-fn mac_menu(frame: &impl HasWindowHandle, app: &App, zoom: f32, minimized: bool) {
-    use raw_window_handle::RawWindowHandle;
+fn mac_menu(frame: &eframe::Frame, app: &App, zoom: f32, minimized: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Some(bar) = &app.menubar else { return };
     let Ok(handle) = frame.window_handle() else {
         return;
@@ -2156,12 +2155,6 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.draw_widget(root, frame);
-    }
-}
-
-impl App {
-    fn draw_widget(&mut self, root: &mut egui::Ui, frame: &impl HasWindowHandle) {
         // Cheap and idempotent; re-applied every frame because winit rewrites the
         // window styles whenever its own flags change (focus, level, visibility).
         apply_window_style(frame, self.opacity);
@@ -3100,7 +3093,7 @@ mod display_tests {
         }
     }
 
-    pub(super) fn personal_slot() -> Slot {
+    fn personal_slot() -> Slot {
         let now = now_unix().div_euclid(60) * 60;
         Slot {
             personal: true,
@@ -3754,7 +3747,7 @@ mod display_tests {
     }
 
     /// A context styled as `App::new` styles it, so text doesn't take drags.
-    pub(super) fn widget_ctx() -> egui::Context {
+    fn widget_ctx() -> egui::Context {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(widget_style);
         ctx
