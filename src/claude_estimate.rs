@@ -165,14 +165,90 @@ struct Event {
     cost: f64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// The saved IDs stay sorted for lookup without a second hash table. New
+/// responses accumulate separately so inserting a batch doesn't shift the list
+/// once per ID. The on-disk representation is still a single JSON object.
+#[derive(Default, PartialEq)]
+struct Responses {
+    saved: Vec<(String, i64)>,
+    added: HashMap<String, i64>,
+}
+
+impl Responses {
+    fn record(&mut self, id: &str, ts: i64) -> bool {
+        if let Ok(index) = self.saved.binary_search_by(|(key, _)| key.as_str().cmp(id)) {
+            // Rollover can replay the same files in a different order.
+            self.saved[index].1 = self.saved[index].1.max(ts);
+            return false;
+        }
+        if let Some(previous) = self.added.get_mut(id) {
+            *previous = (*previous).max(ts);
+            return false;
+        }
+        self.added.insert(id.to_owned(), ts);
+        true
+    }
+
+    fn finish(&mut self, cutoff: i64) {
+        self.saved.retain(|(_, ts)| *ts >= cutoff);
+        if !self.added.is_empty() {
+            self.saved.extend(
+                std::mem::take(&mut self.added)
+                    .into_iter()
+                    .filter(|(_, ts)| *ts >= cutoff),
+            );
+            self.saved.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+}
+
+impl Serialize for Responses {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.saved
+                .iter()
+                .map(|(id, ts)| (id, ts))
+                .chain(&self.added),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Responses {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Ids;
+        impl<'de> serde::de::Visitor<'de> for Ids {
+            type Value = Responses;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map from response IDs to timestamps")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Responses, M::Error> {
+                let mut entries: Vec<(String, i64)> = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    entries.push(pair);
+                }
+                // Older releases wrote IDs in arbitrary order.
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Responses {
+                    saved: entries,
+                    ..Responses::default()
+                })
+            }
+        }
+        d.deserialize_map(Ids)
+    }
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
     /// Where the last scan stopped in each transcript.
     files: HashMap<String, u64>,
     /// Response ids already counted, with their time, since each streamed content
     /// block is logged with the same usage.
-    seen: HashMap<String, i64>,
+    seen: Responses,
     /// One tracker per window label ("5h", "week").
     windows: HashMap<String, Tracker>,
 }
@@ -205,9 +281,8 @@ impl State {
                 *offset = 0; // rewritten; `seen` stops it being counted twice
             }
             if size > *offset {
-                let seen = &mut self.seen;
                 *offset = read_lines(path, *offset, matches, |line| {
-                    parse_line(line, seen, &mut events)
+                    parse_line(line, &mut self.seen, &mut events)
                 });
             }
         });
@@ -215,12 +290,12 @@ impl State {
             .horizon
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        self.seen.retain(|_, ts| *ts >= cutoff);
+        self.seen.finish(cutoff);
         events
     }
 }
 
-fn parse_line(line: &str, seen: &mut HashMap<String, i64>, events: &mut Vec<Event>) {
+fn parse_line(line: &str, seen: &mut Responses, events: &mut Vec<Event>) {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return;
     };
@@ -235,7 +310,7 @@ fn parse_line(line: &str, seen: &mut HashMap<String, i64>, events: &mut Vec<Even
     ) else {
         return;
     };
-    if seen.insert(id.to_string(), ts).is_some() {
+    if !seen.record(id, ts) {
         return;
     }
     // Anthropic's `input_tokens` excludes the cached ones.
@@ -273,13 +348,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_order_does_not_shorten_duplicate_retention() {
+        let mut seen: Responses = serde_json::from_str(r#"{"saved":30}"#).unwrap();
+        assert!(!seen.record("saved", 10));
+        assert!(seen.record("new", 30));
+        assert!(!seen.record("new", 10));
+        seen.finish(20);
+        assert_eq!(
+            serde_json::to_value(seen).unwrap(),
+            serde_json::json!({"saved":30, "new":30})
+        );
+    }
+
+    #[test]
+    fn cached_response_ids_compare_by_content_and_reject_bad_timestamps() {
+        let state = |json| serde_json::from_str::<State>(json);
+        let a = state(r#"{"seen":{"a":5,"b":7}}"#).unwrap();
+        let b = state(r#"{"seen":{"b":7, "a":5}}"#).unwrap();
+        assert!(a == b);
+        assert!(a != state(r#"{"seen":{"a":5,"b":8}}"#).unwrap());
+        assert!(state(r#"{"seen":{"a":"broken"}}"#).is_err());
+        assert!(state(r#"{"seen":[]}"#).is_err());
+    }
+
+    #[test]
+    fn replay_of_saved_responses_never_builds_duplicate_events() {
+        let mut seen: Responses = serde_json::from_str(r#"{"known":1}"#).unwrap();
+        let mut events = Vec::new();
+        let line = r#"{"type":"assistant","timestamp":"2026-09-11T08:50:19Z","message":{"id":"known","usage":{"input_tokens":1000000}}}"#;
+        parse_line(line, &mut seen, &mut events);
+        assert_eq!(events.capacity(), 0);
+        assert!(seen.added.is_empty());
+        assert_eq!(seen.saved[0].1, 1_789_116_619);
+    }
+
+    #[test]
     fn prices_each_response_once() {
         let line = |id: &str, model: &str| {
             format!(
                 r#"{{"type":"assistant","timestamp":"2026-09-11T08:50:19Z","message":{{"id":"{id}","model":"{model}","usage":{{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":1000000,"output_tokens":1000000}}}}}}"#
             )
         };
-        let (mut seen, mut events) = (HashMap::new(), Vec::new());
+        let (mut seen, mut events) = (Responses::default(), Vec::new());
         parse_line(&line("a", "claude-opus-5"), &mut seen, &mut events);
         parse_line(&line("a", "claude-opus-5"), &mut seen, &mut events); // same response, next block
         parse_line(&line("b", "claude-haiku-4-5"), &mut seen, &mut events);

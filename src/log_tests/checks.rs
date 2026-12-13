@@ -44,6 +44,29 @@ fn invalid_cache_write_preserves_the_last_checkpoint() {
 }
 
 #[test]
+fn streamed_responses_in_later_refreshes_are_not_charged_again() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        logs.append(1, logs.now, "\n");
+        logs.check(week, true, 1.0);
+        logs.append(1, logs.now + 1, "\n");
+        logs.append(2, logs.now + 2, "\n");
+        logs.check(week, true, 2.0);
+        logs.check(week, true, 2.0);
+        assert_eq!(history_events("claude"), 2);
+        let path = paths::cache_dir()
+            .unwrap()
+            .join("usage-widget/claude-estimate.json");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            saved["seen"],
+            serde_json::json!({"1": logs.now + 1, "2": logs.now + 2})
+        );
+    });
+}
+
+#[test]
 fn filtered_transcripts_keep_context_and_advance_by_bytes() {
     isolated(|home| {
         let logs = Logs::new(home);
@@ -94,5 +117,32 @@ fn filtered_transcripts_keep_context_and_advance_by_bytes() {
                 assert_eq!(offset, path.metadata().unwrap().len());
             }
         }
+    });
+}
+
+#[test]
+fn idle_refresh_expires_old_ids_without_replaying_responses() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        logs.append(1, logs.now, "\n");
+        logs.check(week, true, 1.0);
+        let cache = paths::cache_dir().unwrap().join("usage-widget");
+        let estimate = cache.join("claude-estimate.json");
+        let spend = cache.join("claude-spend.json");
+        let read = |path: &Path| {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+        };
+        let mut state = read(&estimate);
+        let mut total = read(&spend);
+        state["seen"]["old"] = 1.into();
+        total["scan"]["seen"] = state["seen"].clone();
+        fs::write(&estimate, state.to_string()).unwrap();
+        fs::write(&spend, total.to_string()).unwrap();
+        logs.check(week, true, 1.0);
+        let expected = serde_json::json!({"1": logs.now});
+        assert_eq!(read(&estimate)["seen"], expected);
+        assert_eq!(read(&spend)["scan"]["seen"], expected);
+        assert_eq!(history_events("claude"), 1);
     });
 }
