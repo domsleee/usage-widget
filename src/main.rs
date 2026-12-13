@@ -132,6 +132,8 @@ struct App {
     refresh_tx: Sender<RefreshRequest>,
     /// False until the window has been placed on screen and made topmost (see `settle_window`).
     settled: bool,
+    /// A primary press on a link or button could still become a window drag.
+    pending_drag: bool,
     /// Compact single-line view. Persisted, so the widget reopens the way it was left.
     minimized: bool,
     logos: HashMap<Provider, egui::TextureHandle>,
@@ -217,6 +219,7 @@ impl App {
             rx,
             refresh_tx,
             settled: false,
+            pending_drag: false,
             minimized,
             logos: load_logos(&cc.egui_ctx),
             ratios,
@@ -258,6 +261,7 @@ impl App {
             renewal_error: None,
             renewal_applied_at: None,
             settled: true,
+            pending_drag: false,
             minimized: false,
             logos: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -1137,24 +1141,41 @@ fn name_link(ui: &mut egui::Ui, p: Provider) -> egui::Response {
     response
 }
 
-/// Whether the primary button went down on the background this pass, and not on
-/// a button or link drawn over it. The background is still the drag target under
-/// those, so its own response can't tell them apart.
-fn pressed_on_background(ctx: &egui::Context, bg: &egui::Response) -> bool {
-    if !bg.is_pointer_button_down_on() || !ctx.input(|i| i.pointer.primary_pressed()) {
+/// Start on press to keep the window under the cursor. Only wait for egui's
+/// click threshold when a link or button could actually take the click.
+fn window_drag_started(bg: &egui::Response, pending: &mut bool) -> bool {
+    let ctx = &bg.ctx;
+    let (held, pressed, can_click) = ctx.input(|i| {
+        let p = &i.pointer;
+        (
+            p.primary_down()
+                && !p.secondary_down()
+                && !i.key_pressed(egui::Key::Escape)
+                && (i.focused || p.primary_pressed())
+                && p.press_origin().is_some_and(|at| bg.rect.contains(at)),
+            p.primary_pressed(),
+            p.could_any_button_be_click(),
+        )
+    });
+    if !held || egui::Popup::is_any_open(ctx) {
+        *pending = false;
         return false;
     }
-    let others: Vec<egui::Id> = ctx.interaction_snapshot(|s| {
-        s.hovered
-            .iter()
-            .copied()
-            .filter(|&id| id != bg.id)
-            .collect()
-    });
-    !others.into_iter().any(|id| {
-        ctx.read_response(id)
-            .is_some_and(|r| r.sense.senses_click())
-    })
+    if !pressed {
+        // PointerGone clears egui's drag target when pulling out of the
+        // window. Keep tracking the original press until it ends.
+        return !can_click && std::mem::take(pending);
+    }
+    *pending = can_click && {
+        let hits = ctx.interaction_snapshot(|s| s.contains_pointer.clone());
+        hits.into_iter().any(|id| {
+            id != bg.id
+                && ctx
+                    .read_response(id)
+                    .is_some_and(|r| r.sense.senses_click())
+        })
+    };
+    !*pending
 }
 
 /// The widget's style on top of egui's default.
@@ -2210,24 +2231,20 @@ impl App {
         #[cfg(not(target_os = "macos"))]
         let native_menu_available = cfg!(windows);
 
+        // Cover the full window, including the margins outside the panel content.
+        let bg = root.interact(
+            ctx.viewport_rect(),
+            root.id().with("bg"),
+            Sense::click_and_drag(),
+        );
+        let starting_drag = window_drag_started(&bg, &mut self.pending_drag);
+        if starting_drag {
+            #[cfg(target_os = "macos")]
+            mac_drag::start(&ctx);
+            #[cfg(not(target_os = "macos"))]
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
         egui::CentralPanel::default().frame(panel).show(root, |ui| {
-            // Whole background is a drag handle and a right-click menu target.
-            // `ui.max_rect()` is the content rect, inset by the panel's margin, so
-            // add the margin back or the edges of the window can't be dragged.
-            let bg = ui.interact(
-                ui.max_rect() + panel.total_margin(),
-                ui.id().with("bg"),
-                Sense::click_and_drag(),
-            );
-            // Start on the press itself. Windows' move loop starts from wherever the
-            // cursor is when it takes over and keeps that offset, so waiting for
-            // egui's drag threshold left the window trailing the cursor.
-            let starting_drag = pressed_on_background(&ctx, &bg);
-            if starting_drag {
-                #[cfg(target_os = "macos")]
-                mac_drag::start();
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
             #[cfg(not(windows))]
             if !native_menu_available {
                 bg.context_menu(|ui| {
@@ -3780,6 +3797,85 @@ mod display_tests {
             sent.extend(ui_commands(&ctx, app, size, events));
         }
         sent
+    }
+
+    #[test]
+    fn dragging_from_links_and_buttons_moves_once_without_clicking() {
+        let (mut app, _updates, refresh_rx) = App::for_test(vec![Provider::Claude]);
+        let mut slot = personal_slot();
+        slot.cycle = None; // Show the renewal button next to the name.
+        app.slots.insert(Provider::Claude, slot);
+        let size = widget_size(&mut app);
+        let inset = f32::from(MARGIN) + 6.5;
+        for (name, at) in [
+            ("service link", Pos2::new(48.0, inset)),
+            ("renewal", Pos2::new(inset, inset)),
+            ("refresh", Pos2::new(inset, size.y - inset)),
+        ] {
+            let ctx = widget_ctx();
+            let mut draw = |events| ui_commands(&ctx, &mut app, size, events);
+            draw(vec![]);
+            let down = draw(vec![egui::Event::PointerMoved(at), primary(at, true)]);
+            assert!(
+                !down.contains(&ViewportCommand::StartDrag),
+                "{name} stole click"
+            );
+            let jitter = draw(vec![egui::Event::PointerMoved(at + Vec2::splat(1.0))]);
+            assert!(!jitter.contains(&ViewportCommand::StartDrag));
+            let moved = at + Vec2::new(10.0, 0.0);
+            let drag = draw(vec![egui::Event::PointerMoved(moved)]);
+            assert!(
+                drag.contains(&ViewportCommand::StartDrag),
+                "{name} did not drag"
+            );
+            let more = draw(vec![egui::Event::PointerMoved(at)]);
+            assert!(!more.contains(&ViewportCommand::StartDrag));
+            draw(vec![primary(at, false)]);
+            assert!(ctx.interaction_snapshot(|i| i.clicked.is_none()));
+            assert!(refresh_rx.try_recv().is_err());
+            assert!(app.renewal_lookup.is_none());
+        }
+    }
+
+    #[test]
+    fn fast_outward_drag_uses_the_press_even_if_the_pointer_already_left() {
+        let (mut app, _, _) = App::for_test(vec![]);
+        for minimized in [false, true] {
+            app.minimized = minimized;
+            let ctx = widget_ctx();
+            let size = widget_size(&mut app);
+            let mut draw = |events| ui_commands(&ctx, &mut app, size, events);
+            draw(vec![]);
+            let at = Pos2::new(0.5, size.y / 2.0);
+            let drag = draw(vec![
+                egui::Event::PointerMoved(at),
+                primary(at, true),
+                egui::Event::PointerGone,
+                egui::Event::PointerMoved(Pos2::new(-15.0, at.y)),
+            ]);
+            assert!(drag.contains(&ViewportCommand::StartDrag));
+        }
+    }
+
+    #[test]
+    fn control_drag_survives_leaving_the_window_before_motion_arrives() {
+        let (mut app, _, refresh_rx) = App::for_test(vec![]);
+        let size = widget_size(&mut app);
+        let inset = f32::from(MARGIN) + 6.5;
+        let at = Pos2::new(inset, size.y - inset);
+        let outside = Pos2::new(-10.0, at.y);
+        let commands = press(
+            &mut app,
+            size,
+            at,
+            vec![
+                vec![egui::Event::PointerGone],
+                vec![egui::Event::PointerMoved(outside)],
+                vec![primary(outside, false)],
+            ],
+        );
+        assert!(commands.contains(&ViewportCommand::StartDrag));
+        assert!(refresh_rx.try_recv().is_err());
     }
 
     #[cfg(target_os = "macos")]
