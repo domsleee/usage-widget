@@ -59,8 +59,7 @@ For Google Antigravity quotas, run `/usage` in the interactive Antigravity CLI.
 
 ## Using it
 
-- Drag from anywhere on the widget, including service names and buttons. Click
-  without dragging to use them. The widget remembers its position.
+- Drag it anywhere. It remembers where it was.
 - Right-click to refresh all or a visible service under **Refresh**, minimize, show
   or hide services under **Show**, open usage pages under **View usage**, resize,
   check for updates, edit config, or quit.
@@ -86,15 +85,6 @@ Environment variables override the matching config settings:
 | `USAGE_WIDGET_REFRESH_MINS` | Minutes between refreshes | `5` |
 | `USAGE_WIDGET_OPACITY` | Window opacity, 20-100 | `85` |
 | `USAGE_WIDGET_AUTO_UPDATE` | `0` turns off automatic updates | on |
-
-## Performance checks
-
-Run `python scripts/verify_perf.py` on Windows or `python3 scripts/verify_perf.py`
-on macOS to check scanner CPU time, peak RAM and refresh time in the background.
-The [performance checks](docs/performance.md) use synthetic data and no model calls.
-
-The [Windows drag check](docs/drag-performance.md) measures movement and drawing
-in a hidden window without moving the pointer or taking focus.
 
 ## Notes
 
