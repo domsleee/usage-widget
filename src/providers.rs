@@ -1051,6 +1051,7 @@ fn claude_usage(
         });
     };
 
+    let logs = std::cell::LazyCell::new(crate::claude_estimate::logs);
     // Claude reports whole percents; estimate the part of the next one from local use.
     let mut estimated = Vec::new();
     let mut history_problem = None;
@@ -1073,7 +1074,7 @@ fn claude_usage(
         } else {
             "usage_snapshot"
         };
-        let fractions = crate::claude_estimate::fractions(&refs, data_at, &plan, source)
+        let fractions = crate::claude_estimate::fractions(&logs, &refs, data_at, &plan, source)
             .unwrap_or_else(|e| {
                 history_problem = Some(e);
                 vec![None; readings.len()]
@@ -1115,7 +1116,9 @@ fn claude_usage(
         cycle,
         note,
         estimated,
-        api_spend: week_api_spend(&meters, crate::claude_estimate::week_spend),
+        api_spend: week_api_spend(&meters, |window| {
+            crate::claude_estimate::week_spend(&logs, window)
+        }),
         meters,
     })
 }
@@ -1562,6 +1565,7 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
         ));
     }
 
+    let logs = std::cell::LazyCell::new(crate::codex_estimate::logs);
     // Codex reports whole percents; estimate the part of the next one from local use.
     let mut estimated = Vec::new();
     let mut note = None;
@@ -1572,7 +1576,8 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
             .find(|m| m.label.as_deref() == Some("week") && m.unit == Unit::Percent)
             && let Some(window) = week.resets_at
         {
-            match crate::codex_estimate::fraction(week.used, window, plan_type, observed_at) {
+            match crate::codex_estimate::fraction(&logs, week.used, window, plan_type, observed_at)
+            {
                 Ok(Some(fraction)) => {
                     week.used = week.used.round() + fraction.clamp(0.0, 0.99);
                     estimated.extend(week.label.clone());
@@ -1588,7 +1593,9 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
         cycle,
         note,
         estimated,
-        api_spend: week_api_spend(&meters, crate::codex_estimate::week_spend),
+        api_spend: week_api_spend(&meters, |window| {
+            crate::codex_estimate::week_spend(&logs, window)
+        }),
         meters,
     })
 }

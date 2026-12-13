@@ -135,3 +135,27 @@ fn check_refresh(home: &Path) {
     assert_eq!(history_events("claude"), 3);
     assert_eq!(history_events("codex"), 4);
 }
+
+#[test]
+fn shorter_transcripts_resume_without_double_charging() {
+    isolated(|home| {
+        let logs = Logs::new(home);
+        let week = logs.now + 3600;
+        let session = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\"}}\n";
+        fs::write(&logs.codex, session).unwrap();
+        logs.append(1, logs.now, "\n");
+        logs.append(2, logs.now, "\n");
+        logs.check(week, true, 2.0);
+
+        // Each file now contains just the last reading from the same session.
+        fs::write(&logs.claude, b"").unwrap();
+        fs::write(&logs.codex, session).unwrap();
+        logs.append(2, logs.now, "\n");
+        logs.check(week, true, 2.0);
+
+        // The new reading ends at the original file size. A stale cursor misses it.
+        logs.append(3, logs.now, "\n");
+        logs.check(week, true, 3.0);
+        assert_eq!(history_events("claude"), 3);
+    });
+}
