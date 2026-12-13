@@ -105,11 +105,15 @@ local estimates apply only to whole-percent readings.
 
 ## API spend this week
 
-Hovering a service name shows its plan and, for plans with a weekly window, what
-this computer's CLI use in that window would have cost at API prices, for example
-`Claude Pro ($12.34 API spend this week)`. It is priced from the Claude Code and
-Codex CLI logs (Codex at the rate card's credit price), so web, cloud and other
-devices are not counted. It needs no setting and is separate from `estimate`.
+Hover over a service name (the percentage in compact view) to see the plan and
+what this computer's CLI use in the weekly window would have cost at API prices,
+for example `Claude Pro ($12.34 API spend this week)`. The widget calculates
+spend in the background on first hover and reuses it until the next successful
+refresh. The `usage` command also calculates spend for its JSON output.
+
+With `estimate = false`, routine refreshes skip the Claude Code and Codex CLI
+logs. Enabling `estimate` still reads them for fractional percentages. Spend
+covers only local CLI use, with Codex priced at the rate card's credit price.
 
 ## Credentials
 

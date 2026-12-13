@@ -28,11 +28,14 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Margin, PointerButton, Pos2, RichText, Sense,
     Shape, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
-use providers::{Cycle, FetchError, Meter, Problem, Provider, Unit, Usage, money, spend_meter};
+use providers::{
+    Cycle, FetchError, Meter, Problem, Provider, SpendQuery, Unit, Usage, money, spend_meter,
+};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use timeutil::{
     ago, local_datetime, local_when, now_unix, reset_date_time, until_next_minute, window_until,
@@ -76,14 +79,14 @@ struct Update {
     started: std::time::Instant,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Slot {
     personal: bool,
     plan: Option<String>,
     cycle: Option<Cycle>,
     note: Option<String>,
     estimated: Vec<String>,
-    api_spend: Option<f64>,
+    api_spend: Option<HoverSpend>,
     meters: Option<Vec<Meter>>,
     error: Option<FetchError>,
     updated: Option<i64>,
@@ -446,13 +449,14 @@ impl App {
                     }
                     slot.note = usage.note;
                     slot.estimated = usage.estimated;
-                    slot.api_spend = usage.api_spend;
+                    slot.api_spend = usage.api_spend.map(HoverSpend::new);
                     slot.meters = Some(usage.meters);
                     slot.error = None;
                 }
                 Err(e) => {
                     if e.problem == Problem::NotAvailable || slot.meters.is_none() {
                         slot.meters = None;
+                        slot.api_spend = None;
                         slot.updated = Some(u.at);
                     }
                     slot.error = Some(e);
@@ -1176,15 +1180,54 @@ fn hover_style(style: &mut egui::Style) {
 
 const HOVER_SIZE: f32 = 10.5;
 
-/// "Claude Pro ($12.34 API spend this week)": the service, its plan, and what
-/// this computer's CLI use in the weekly window would have cost at API prices.
-fn plan_summary(p: Provider, slot: &Slot) -> String {
+/// Start at most one background scan per reading, even when switching views.
+/// A refresh replaces the whole lookup, so a late result cannot update a new reading.
+struct HoverSpend {
+    query: SpendQuery,
+    result: OnceCell<Arc<OnceLock<f64>>>,
+}
+
+impl HoverSpend {
+    fn new(query: SpendQuery) -> Self {
+        Self {
+            query,
+            result: Default::default(),
+        }
+    }
+
+    fn get(&self, ctx: &egui::Context) -> Option<f64> {
+        let result = self.result.get_or_init(|| {
+            let value = Arc::new(OnceLock::new());
+            let reply = Arc::downgrade(&value);
+            let ctx = ctx.clone();
+            let query = self.query;
+            std::thread::spawn(move || {
+                // A refresh can replace a tooltip while it is still scanning.
+                // Serialize writers to the same on-disk spend cache.
+                static SCAN: Mutex<()> = Mutex::new(());
+                let guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(reply) = reply.upgrade() else { return };
+                let amount = query.run();
+                drop(guard);
+                if let Some(amount) = amount {
+                    let _ = reply.set(amount);
+                    ctx.request_repaint();
+                }
+            });
+            value
+        });
+        result.get().copied()
+    }
+}
+
+/// "Claude Pro ($12.34 API spend this week)" once the local price is available.
+fn plan_summary(ctx: &egui::Context, p: Provider, slot: &Slot) -> String {
     let mut text = p.name().to_string();
     if let Some(plan) = &slot.plan {
         text.push(' ');
         text.push_str(plan);
     }
-    if let Some(spend) = slot.api_spend {
+    if let Some(spend) = slot.api_spend.as_ref().and_then(|spend| spend.get(ctx)) {
         text.push_str(&format!(" (${spend:.2} API spend this week)"));
     }
     text
@@ -1437,7 +1480,10 @@ fn provider_block(
         if p == Provider::Claude {
             renewal.context_menu(&response);
         }
-        response.on_hover_text(plan_summary(p, slot));
+        response.on_hover_ui(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label(plan_summary(ui.ctx(), p, slot));
+        });
         if let Some(meter) = selected
             && let Some(reset) = format.reset_label(meter)
         {
@@ -1985,10 +2031,10 @@ fn compact_row(
         ui.label(RichText::new(empty).size(11.5).color(MUTED));
     }
     for (i, p) in providers.iter().enumerate() {
+        let Some(slot) = slots.get(p) else { continue };
         if i > 0 {
             ui.add_space(8.0);
         }
-        let slot = slots.get(p).cloned().unwrap_or_default();
         provider_logo(ui, *p, logos);
         ui.label(RichText::new(p.short_name()).size(11.5).color(MUTED));
         let top = bindings
@@ -2022,8 +2068,9 @@ fn compact_row(
             ui.label(RichText::new("!").size(11.5).strong().color(ERR))
                 .on_hover_text(&e.detail);
         }
-        let hover = usage_hover(&slot, precision);
-        resp.on_hover_ui(|ui| hover.show(ui, &plan_summary(*p, &slot)));
+        resp.on_hover_ui(|ui| {
+            usage_hover(slot, precision).show(ui, &plan_summary(ui.ctx(), *p, slot));
+        });
     }
 }
 
@@ -2480,6 +2527,12 @@ mod lookup_tests {
     }
 }
 
+fn usage_json(usage: Usage) -> serde_json::Value {
+    let mut json = serde_json::json!(usage);
+    json["api_spend"] = usage.api_spend.and_then(SpendQuery::run).into();
+    json
+}
+
 /// Reads the same subscription data as the widget without opening a window.
 fn print_usage() {
     let (mut config, config_error) = config::load();
@@ -2488,7 +2541,7 @@ fn print_usage() {
     let mut services = serde_json::Map::new();
     for provider in Provider::ALL.into_iter().filter(|p| config.enabled(*p)) {
         let result = match provider.fetch(&config) {
-            Ok(usage) => serde_json::json!({ "usage": usage }),
+            Ok(usage) => serde_json::json!({ "usage": usage_json(usage) }),
             Err(error) => serde_json::json!({
                 "error": error.problem.label(),
                 "detail": error.detail,
@@ -3297,16 +3350,12 @@ mod display_tests {
                 .collect::<Vec<_>>(),
             ["5h", "week"]
         );
-        assert_eq!(plan_summary(Provider::Claude, &slot), "Claude Max 5x");
-        let spent = Slot {
-            api_spend: Some(1234.5),
-            ..slot.clone()
-        };
+        let ctx = egui::Context::default();
+        assert_eq!(plan_summary(&ctx, Provider::Claude, &slot), "Claude Max 5x");
         assert_eq!(
-            plan_summary(Provider::Claude, &spent),
-            "Claude Max 5x ($1234.50 API spend this week)"
+            plan_summary(&ctx, Provider::Codex, &Slot::default()),
+            "Codex"
         );
-        assert_eq!(plan_summary(Provider::Codex, &Slot::default()), "Codex");
         let hover = usage_hover(&slot, 0);
         assert!(hover.cycle.as_deref().unwrap().starts_with("renews 9d"));
         let rows: Vec<_> = hover
@@ -3361,6 +3410,85 @@ mod display_tests {
                 .unwrap();
             app.drain();
             assert_eq!(app.ratios["Claude"].weekly_per_five_hour(), expected);
+        }
+    }
+
+    fn weekly_usage(read: fn(i64) -> Option<f64>) -> Usage {
+        let meters = vec![window("week", 25.0, 12345)];
+        Usage {
+            personal: true,
+            plan: Some("Max 5x".into()),
+            cycle: None,
+            note: None,
+            estimated: Vec::new(),
+            api_spend: SpendQuery::for_week(&meters, read),
+            meters,
+        }
+    }
+
+    #[test]
+    fn usage_json_includes_spend_without_percentage_estimates() {
+        let json = usage_json(weekly_usage(|window| Some(window as f64 / 10.0)));
+        assert_eq!(json["api_spend"], 1234.5);
+        assert_eq!(json["estimated"], serde_json::json!([]));
+        let json = usage_json(weekly_usage(|_| None));
+        assert_eq!(json.get("api_spend"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn weekly_spend_is_loaded_once_on_hover_per_reading() {
+        use std::sync::atomic::AtomicUsize;
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let provider = Provider::Claude;
+        let (mut app, updates, _) = App::for_test(vec![provider]);
+        for (minimized, target) in [(false, "Claude"), (true, "25%")] {
+            let before = READS.load(Ordering::SeqCst);
+            updates
+                .send(Update {
+                    provider,
+                    result: Ok(weekly_usage(|window| {
+                        READS.fetch_add(1, Ordering::SeqCst);
+                        Some(window as f64 / 10.0)
+                    })),
+                    at: now_unix(),
+                    started: std::time::Instant::now(),
+                })
+                .unwrap();
+            app.drain();
+            app.minimized = minimized;
+            let ctx = widget_ctx();
+            ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+            let size = Vec2::splat(400.0);
+            let idle = widget_output(&ctx, &mut app, size, vec![]);
+            let spend = app.slots[&provider].api_spend.as_ref().unwrap();
+            assert!(spend.result.get().is_none());
+            assert_eq!(READS.load(Ordering::SeqCst), before);
+            let at = idle
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == target => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            widget_output(&ctx, &mut app, size, vec![egui::Event::PointerMoved(at)]);
+            let spend = app.slots[&provider].api_spend.as_ref().unwrap();
+            let pending = spend.result.get().expect("hover starts a scan");
+            assert_eq!(*pending.wait(), 1234.5);
+            let hovered = widget_output(&ctx, &mut app, size, vec![]);
+            let labels = rendered_text(&hovered);
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s == "Claude Max 5x ($1234.50 API spend this week)"),
+                "{labels:?}"
+            );
+            assert_eq!(READS.load(Ordering::SeqCst), before + 1);
         }
     }
 
@@ -3630,13 +3758,12 @@ mod display_tests {
         output.textures_delta.clear();
     }
 
-    /// The commands one `App::ui` pass sends, in a window of `size`.
-    fn ui_commands(
+    fn widget_output(
         ctx: &egui::Context,
         app: &mut App,
         size: Vec2,
         events: Vec<egui::Event>,
-    ) -> Vec<ViewportCommand> {
+    ) -> egui::FullOutput {
         // eframe's windowless stand-in, as egui_kittest uses for testing apps.
         let mut frame = eframe::Frame::_new_kittest();
         let mut output = ctx.run_ui(
@@ -3649,6 +3776,16 @@ mod display_tests {
         );
         output.textures_delta.clear();
         output
+    }
+
+    /// The commands one `App::ui` pass sends, in a window of `size`.
+    fn ui_commands(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) -> Vec<ViewportCommand> {
+        widget_output(ctx, app, size, events)
             .viewport_output
             .remove(&egui::ViewportId::ROOT)
             .map(|v| v.commands)

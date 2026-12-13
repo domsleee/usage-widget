@@ -185,20 +185,31 @@ pub struct Usage {
     pub note: Option<String>,
     /// Labels of meters whose values include a local estimate (see `estimate`).
     pub estimated: Vec<String>,
-    /// Dollars this computer's CLI use in the current weekly window would have
-    /// cost at API prices. Absent without a weekly window.
-    pub api_spend: Option<f64>,
+    /// Only a tooltip or the usage command needs to read the local transcripts.
+    #[serde(skip)]
+    pub api_spend: Option<SpendQuery>,
     pub meters: Vec<Meter>,
 }
 
-/// See `Usage::api_spend`: priced from the local logs for the weekly window in
-/// `meters`, if there is one.
-fn week_api_spend(meters: &[Meter], spend: impl FnOnce(i64) -> Option<f64>) -> Option<f64> {
-    meters
-        .iter()
-        .find(|m| m.unit == Unit::Percent && m.label.as_deref() == Some("week"))
-        .and_then(|m| m.resets_at)
-        .and_then(spend)
+/// A weekly reset and its local price reader. Creating this does no file I/O.
+#[derive(Clone, Copy)]
+pub struct SpendQuery {
+    window: i64,
+    read: fn(i64) -> Option<f64>,
+}
+
+impl SpendQuery {
+    pub fn for_week(meters: &[Meter], read: fn(i64) -> Option<f64>) -> Option<Self> {
+        let window = meters
+            .iter()
+            .find(|m| m.unit == Unit::Percent && m.label.as_deref() == Some("week"))?
+            .resets_at?;
+        Some(Self { window, read })
+    }
+
+    pub fn run(self) -> Option<f64> {
+        (self.read)(self.window)
+    }
 }
 
 /// A billing-cycle boundary; `verb` is "renews", "resets" or "ends".
@@ -1115,7 +1126,7 @@ fn claude_usage(
         cycle,
         note,
         estimated,
-        api_spend: week_api_spend(&meters, crate::claude_estimate::week_spend),
+        api_spend: SpendQuery::for_week(&meters, crate::claude_estimate::week_spend),
         meters,
     })
 }
@@ -1588,7 +1599,7 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
         cycle,
         note,
         estimated,
-        api_spend: week_api_spend(&meters, crate::codex_estimate::week_spend),
+        api_spend: SpendQuery::for_week(&meters, crate::codex_estimate::week_spend),
         meters,
     })
 }
@@ -1808,6 +1819,26 @@ mod tests {
                 assert_eq!(state.last_attempt, 0);
             }
         }
+    }
+
+    #[test]
+    fn refreshing_a_weekly_meter_does_not_read_transcripts() {
+        let mut meters = [Meter {
+            label: Some("week".into()),
+            used: 25.0,
+            total: 100.0,
+            unit: Unit::Percent,
+            resets_at: Some(1_800_000_000),
+        }];
+        let query = |meters: &[Meter]| {
+            SpendQuery::for_week(meters, |_| panic!("read transcripts during refresh"))
+        };
+        assert!(query(&meters).is_some());
+        meters[0].unit = Unit::Dollars;
+        assert!(query(&meters).is_none());
+        meters[0].unit = Unit::Percent;
+        meters[0].resets_at = None;
+        assert!(query(&meters).is_none());
     }
 
     #[test]
