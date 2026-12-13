@@ -3,10 +3,12 @@
 
 use eframe::egui::{self, Event, PointerButton};
 use eframe::{EframeWinitApplication, UserEvent};
-use objc2_app_kit::NSEvent;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSEvent, NSEventType};
+use objc2_foundation::MainThreadMarker;
 use std::cell::Cell;
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, MouseButton, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::WindowId;
@@ -19,22 +21,33 @@ enum Drag {
 }
 
 thread_local! {
-    // The widget and winit both run on the main thread. Only a background
-    // press starts a window drag. A press on a control still needs motion.
+    // Deliver motion to egui until it hands the gesture off to WindowServer.
     static DRAG: Cell<Drag> = const { Cell::new(Drag::Idle) };
+    static MOUSE_DOWN: Cell<Option<Retained<NSEvent>>> = const { Cell::new(None) };
 }
 
-pub(super) fn start() {
+pub(super) fn start(ctx: &egui::Context) {
     DRAG.set(Drag::Moving);
+    // AppKit wants the original mouse-down. By the time a link or button
+    // becomes a drag, winit's currentEvent is usually a mouse-dragged event.
+    if let Some(down) = MOUSE_DOWN.take()
+        && let Some(mtm) = MainThreadMarker::new()
+        && let Some(window) = down.window(mtm)
+    {
+        window.performWindowDragWithEvent(&down);
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
 }
 
 fn released() {
+    MOUSE_DOWN.set(None);
     if DRAG.get() == Drag::Moving {
         DRAG.set(Drag::Released);
     }
 }
 
-// AppKit can consume mouse-up. egui still owns the background press until
+// AppKit can consume mouse-up. egui still owns the press until
 // it sees a release, even if the user has since pressed a different button.
 pub(super) fn finish_input(ctx: &egui::Context, input: &mut egui::RawInput) {
     if DRAG.get() != Drag::Released {
@@ -165,6 +178,18 @@ impl ApplicationHandler<UserEvent> for Widget<'_> {
         if skip_motion(&event, left_down) {
             return;
         }
+        if let WindowEvent::MouseInput {
+            button: MouseButton::Left,
+            state: ElementState::Pressed,
+            ..
+        } = event
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            let down = NSApplication::sharedApplication(mtm)
+                .currentEvent()
+                .filter(|e| e.r#type() == NSEventType::LeftMouseDown);
+            MOUSE_DOWN.set(down);
+        }
         // eframe 0.36 handles normal closes by dropping the window. During
         // redraw only a paint error asks winit to exit immediately.
         let drawing = matches!(event, WindowEvent::RedrawRequested) && !el.exiting();
@@ -213,8 +238,8 @@ impl ApplicationHandler<UserEvent> for Widget<'_> {
 }
 
 #[test]
-fn only_background_drags_suppress_motion_and_always_resume_hover() {
-    use winit::event::ElementState;
+fn only_native_drags_suppress_motion_and_always_resume_hover() {
+    let ctx = egui::Context::default();
     let cursor = WindowEvent::CursorMoved {
         device_id: DeviceId::dummy(),
         position: (10., 20.).into(),
@@ -232,7 +257,7 @@ fn only_background_drags_suppress_motion_and_always_resume_hover() {
         WindowEvent::Focused(false),
         cursor.clone(),
     ] {
-        start();
+        start(&ctx);
         assert!(skip_motion(&cursor, || true));
         assert!(!skip_motion(&WindowEvent::RedrawRequested, || true));
         assert!(!skip_motion(

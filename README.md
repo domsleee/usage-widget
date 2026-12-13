@@ -59,7 +59,8 @@ For Google Antigravity quotas, run `/usage` in the interactive Antigravity CLI.
 
 ## Using it
 
-- Drag it anywhere. It remembers where it was.
+- Drag from anywhere on the widget, including service names and buttons. Click
+  without dragging to use them. The widget remembers its position.
 - Right-click to refresh all or a visible service under **Refresh**, minimize, show
   or hide services under **Show**, open usage pages under **View usage**, resize,
   check for updates, edit config, or quit.
